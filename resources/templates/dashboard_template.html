@@ -1370,15 +1370,16 @@
 
         // KPI 2: Statutory Deadlines
         const dl = d.deadlines || {};
-        document.getElementById('kpi-cica-date').textContent = dl.cica_stay_iso || '2026-08-19';
-        document.getElementById('kpi-gao-date').textContent = 'GAO 10d: ' + (dl.gao_statutory_iso || '2026-08-24');
+        document.getElementById('kpi-cica-date').textContent = dl.cica_stay_iso || 'Not Provided';
+        document.getElementById('kpi-gao-date').textContent = 'GAO 10d: ' + (dl.gao_statutory_iso || 'Not Provided');
         const tl = idx.timeline || {};
+        const shortMd = function (iso) { return (iso && String(iso).length >= 10) ? String(iso).slice(5) : '--'; };
         const steps = [
-          { lbl: 'RFP ' + (tl.rfp_issued || '').slice(5), cls: 'done' },
-          { lbl: 'SSDD ' + (tl.ssdd_award || '').slice(5), cls: 'done' },
-          { lbl: 'Q&A ' + (dl.debriefing_concluded_iso || '').slice(5), cls: 'done' },
-          { lbl: 'CICA ' + (dl.cica_stay_iso || '').slice(5), cls: 'urgent' },
-          { lbl: 'GAO ' + (dl.gao_statutory_iso || '').slice(5), cls: 'statute' }
+          { lbl: 'RFP ' + shortMd(tl.rfp_issued), cls: 'done' },
+          { lbl: 'SSDD ' + shortMd(tl.ssdd_award), cls: 'done' },
+          { lbl: 'Q&A ' + shortMd(dl.debriefing_concluded_iso), cls: 'done' },
+          { lbl: 'CICA ' + shortMd(dl.cica_stay_iso), cls: 'urgent' },
+          { lbl: 'GAO ' + shortMd(dl.gao_statutory_iso), cls: 'statute' }
         ];
         document.getElementById('kpi-timeline-bar').innerHTML = steps.map(function (st) {
           return '<div class="timeline-step ' + st.cls + '" title="' + escapeHtml(st.lbl) + '">' + escapeHtml(st.lbl) + '</div>';
@@ -1521,8 +1522,8 @@
 
       function renderDiagnosticsTable(diag) {
         const details = diag.details || [];
-        const nAcc = diag.naive ? diag.naive.accuracy.toFixed(1) : '0.0';
-        const oAcc = diag.optimized ? diag.optimized.accuracy.toFixed(1) : '100.0';
+        const nAcc = diag.naive ? Number(diag.naive.accuracy || 0).toFixed(1) : '0.0';
+        const oAcc = diag.optimized ? Number(diag.optimized.accuracy || 0).toFixed(1) : '0.0';
         document.getElementById('rag-summary-metric').textContent = 'Naive ' + nAcc + '% -> Legal RAG ' + oAcc + '%';
 
         const tbody = document.getElementById('diagnostics-tbody');
@@ -1831,8 +1832,14 @@
         const plotW = W - padL - padR;
         const plotH = H - padT - padB;
 
-        const pPriceM = ((Number(prot.evaluated_price) || 94500000) / 1e6);
-        const aPriceM = ((Number(awd.evaluated_price) || 82200000) / 1e6);
+        const pPriceM = ((Number(prot.evaluated_price) || 0) / 1e6);
+        const aPriceM = ((Number(awd.evaluated_price) || 0) / 1e6);
+        if (!(pPriceM > 0 && aPriceM > 0)) {
+          wrap.innerHTML = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="Evaluated Price vs Technical Merit Coordinate Plot">' +
+            '<text x="' + (W / 2) + '" y="' + (H / 2) + '" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="11.5" fill="' + textSec + '">Evaluated price data not provided in corpus.</text>' +
+            '</svg>';
+          return;
+        }
         const minP = Math.floor(Math.min(pPriceM, aPriceM) * 0.85);
         const maxP = Math.ceil(Math.max(pPriceM, aPriceM) * 1.12);
 
@@ -2407,6 +2414,80 @@
       async function extractDocxBrowser(arrayBuffer) {
         const bytes = new Uint8Array(arrayBuffer);
         const view = new DataView(arrayBuffer);
+        const decoder = new TextDecoder('utf-8');
+
+        async function inflateEntry(method, compSlice) {
+          let xmlText = '';
+          if (method === 0) {
+            xmlText = decoder.decode(compSlice);
+          } else if (method === 8 && typeof DecompressionStream !== 'undefined') {
+            const ds = new DecompressionStream('deflate-raw');
+            const writer = ds.writable.getWriter();
+            writer.write(compSlice);
+            writer.close();
+            const buf = await new Response(ds.readable).arrayBuffer();
+            xmlText = decoder.decode(buf);
+          }
+          if (!xmlText) return '';
+          if (typeof DOMParser !== 'undefined') {
+            const xmlDoc = new DOMParser().parseFromString(xmlText, 'application/xml');
+            const paragraphs = Array.from(xmlDoc.getElementsByTagNameNS('*', 'p'));
+            return paragraphs.map(function (p) {
+              return Array.from(p.getElementsByTagNameNS('*', 't')).map(function (t) { return t.textContent || ''; }).join('');
+            }).filter(Boolean).join('\n');
+          }
+          const paras = [];
+          const pRe = /<w:p\b[^>]*>([\s\S]*?)<\/w:p>/g;
+          let pm;
+          while ((pm = pRe.exec(xmlText)) !== null) {
+            const texts = [];
+            const tRe = /<w:t\b[^>]*>([\s\S]*?)<\/w:t>/g;
+            let tm;
+            while ((tm = tRe.exec(pm[1])) !== null) {
+              texts.push(tm[1].replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&apos;/g, "'"));
+            }
+            const joined = texts.join('');
+            if (joined) paras.push(joined);
+          }
+          return paras.join('\n');
+        }
+
+        // Primary path: parse ZIP End-of-Central-Directory (0x06054b50) and Central Directory (0x02014b50)
+        // Handles real-world Word/Google Docs/LibreOffice .docx using bit-3 streaming data descriptors.
+        let eocdOffset = -1;
+        const minEocd = Math.max(0, bytes.length - 65557);
+        for (let pos = bytes.length - 22; pos >= minEocd; pos--) {
+          if (view.getUint32(pos, true) === 0x06054b50) {
+            eocdOffset = pos;
+            break;
+          }
+        }
+        if (eocdOffset >= 0) {
+          const entryCount = view.getUint16(eocdOffset + 10, true);
+          let cdOffset = view.getUint32(eocdOffset + 16, true);
+          for (let i = 0; i < entryCount && cdOffset + 46 <= bytes.length; i++) {
+            if (view.getUint32(cdOffset, true) !== 0x02014b50) break;
+            const method = view.getUint16(cdOffset + 10, true);
+            const compSize = view.getUint32(cdOffset + 20, true);
+            const nameLen = view.getUint16(cdOffset + 28, true);
+            const extraLen = view.getUint16(cdOffset + 30, true);
+            const commentLen = view.getUint16(cdOffset + 32, true);
+            const localHeaderOffset = view.getUint32(cdOffset + 42, true);
+            const name = decoder.decode(bytes.subarray(cdOffset + 46, cdOffset + 46 + nameLen));
+            if (name === 'word/document.xml' && localHeaderOffset + 30 <= bytes.length && view.getUint32(localHeaderOffset, true) === 0x04034b50) {
+              const lNameLen = view.getUint16(localHeaderOffset + 26, true);
+              const lExtraLen = view.getUint16(localHeaderOffset + 28, true);
+              const dataStart = localHeaderOffset + 30 + lNameLen + lExtraLen;
+              if (dataStart + compSize <= bytes.length) {
+                return await inflateEntry(method, bytes.subarray(dataStart, dataStart + compSize));
+              }
+            }
+            cdOffset += 46 + nameLen + extraLen + commentLen;
+          }
+          return '';
+        }
+
+        // Fallback: local file header walk if EOCD absent
         let offset = 0;
         while (offset + 30 < bytes.length) {
           const sig = view.getUint32(offset, true);
@@ -2415,29 +2496,11 @@
           const compSize = view.getUint32(offset + 18, true);
           const nameLen = view.getUint16(offset + 26, true);
           const extraLen = view.getUint16(offset + 28, true);
-          const name = new TextDecoder('utf-8').decode(bytes.subarray(offset + 30, offset + 30 + nameLen));
+          const name = decoder.decode(bytes.subarray(offset + 30, offset + 30 + nameLen));
           const dataStart = offset + 30 + nameLen + extraLen;
           const compSlice = bytes.subarray(dataStart, dataStart + compSize);
-
-          if (name === 'word/document.xml') {
-            let xmlText = '';
-            if (method === 0) {
-              xmlText = new TextDecoder('utf-8').decode(compSlice);
-            } else if (method === 8 && typeof DecompressionStream !== 'undefined') {
-              const ds = new DecompressionStream('deflate-raw');
-              const writer = ds.writable.getWriter();
-              writer.write(compSlice);
-              writer.close();
-              const buf = await new Response(ds.readable).arrayBuffer();
-              xmlText = new TextDecoder('utf-8').decode(buf);
-            }
-            if (xmlText) {
-              const xmlDoc = new DOMParser().parseFromString(xmlText, 'application/xml');
-              const paragraphs = Array.from(xmlDoc.getElementsByTagNameNS('*', 'p'));
-              return paragraphs.map(function (p) {
-                return Array.from(p.getElementsByTagNameNS('*', 't')).map(function (t) { return t.textContent || ''; }).join('');
-              }).filter(Boolean).join('\n');
-            }
+          if (name === 'word/document.xml' && compSize > 0) {
+            return await inflateEntry(method, compSlice);
           }
           offset = dataStart + compSize;
         }
@@ -2560,19 +2623,63 @@
         return n;
       }
 
+      const MONTH_MAP_JS = {
+        january: 1, jan: 1, february: 2, feb: 2, march: 3, mar: 3,
+        april: 4, apr: 4, may: 5, june: 6, jun: 6, july: 7, jul: 7,
+        august: 8, aug: 8, september: 9, sep: 9, sept: 9,
+        october: 10, oct: 10, november: 11, nov: 11, december: 12, dec: 12
+      };
+
+      function validIsoDateJS(y, m, d) {
+        if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return null;
+        if (m < 1 || m > 12 || d < 1 || d > 31) return null;
+        const dt = new Date(Date.UTC(y, m - 1, d));
+        if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) return null;
+        return String(y).padStart(4, '0') + '-' + String(m).padStart(2, '0') + '-' + String(d).padStart(2, '0');
+      }
+
       function parseFlexDateJS(str) {
         if (!str) return null;
-        const iso = String(str).match(/\b(20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b/);
-        if (iso) return iso[0];
-        const d = new Date(str);
-        if (!isNaN(d.getTime())) {
-          return d.toISOString().slice(0, 10);
+        const s = String(str);
+        const isoRe = /\b(20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b/g;
+        let m;
+        while ((m = isoRe.exec(s)) !== null) {
+          const valid = validIsoDateJS(parseInt(m[1], 10), parseInt(m[2], 10), parseInt(m[3], 10));
+          if (valid) return valid;
+        }
+        const slashRe = /\b(0?[1-9]|1[0-2])\/(0?[1-9]|[12]\d|3[01])\/(20\d{2})\b/g;
+        while ((m = slashRe.exec(s)) !== null) {
+          const valid = validIsoDateJS(parseInt(m[3], 10), parseInt(m[1], 10), parseInt(m[2], 10));
+          if (valid) return valid;
+        }
+        const namedRe = /\b(January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\.?\s+(\d{1,2}),?\s+(20\d{2})\b/gi;
+        while ((m = namedRe.exec(s)) !== null) {
+          const mo = MONTH_MAP_JS[m[1].toLowerCase().replace(/\.$/, '')];
+          if (mo) {
+            const valid = validIsoDateJS(parseInt(m[3], 10), mo, parseInt(m[2], 10));
+            if (valid) return valid;
+          }
         }
         return null;
       }
 
-      function calcDeadlinesJS(recvIso, concIso) {
-        const baseStr = concIso || recvIso || new Date().toISOString().slice(0, 10);
+      function calcDeadlinesJS(recvRaw, concRaw) {
+        const recvIso = parseFlexDateJS(recvRaw);
+        const concIso = parseFlexDateJS(concRaw);
+        const baseStr = concIso || recvIso;
+        if (!baseStr) {
+          return {
+            debriefing_received: 'Not Provided',
+            debriefing_concluded: 'Not Provided',
+            debriefing_received_iso: null,
+            debriefing_concluded_iso: null,
+            cica_stay_iso: null,
+            cica_stay_deadline: 'Not Provided',
+            gao_statutory_iso: null,
+            gao_statutory_deadline: 'Not Provided',
+            is_timely: false
+          };
+        }
         const start = new Date((recvIso || baseStr) + 'T12:00:00Z');
         const conc = new Date(baseStr + 'T12:00:00Z');
         const addDaysRoll = function (dt, days) {
@@ -2597,6 +2704,176 @@
           gao_statutory_deadline: fmtLong(gao) + ' (5:30 PM EST)',
           is_timely: true
         };
+      }
+
+      function toRomanJS(num) {
+        if (!Number.isInteger(num) || num <= 0) return String(num);
+        const pairs = [
+          [1000, 'M'], [900, 'CM'], [500, 'D'], [400, 'CD'],
+          [100, 'C'], [90, 'XC'], [50, 'L'], [40, 'XL'],
+          [10, 'X'], [9, 'IX'], [5, 'V'], [4, 'IV'], [1, 'I']
+        ];
+        let rem = num;
+        let out = '';
+        for (let i = 0; i < pairs.length; i++) {
+          while (rem >= pairs[i][0]) {
+            out += pairs[i][1];
+            rem -= pairs[i][0];
+          }
+        }
+        return out;
+      }
+
+      function cleanTextJS(text) {
+        return String(text || '').replace(/[*_#`]/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+      }
+
+      function searchDocsJS(cleanDocs, query, topK) {
+        const qLow = String(query || '').toLowerCase();
+        const exactPhrases = [];
+        const phraseRe = /"([^"]*)"/g;
+        let pm;
+        while ((pm = phraseRe.exec(qLow)) !== null) {
+          const p = pm[1].trim();
+          if (p) exactPhrases.push(p);
+        }
+        const unquoted = qLow.replace(/"[^"]*"/g, ' ');
+        const tokens = unquoted.split(/\s+/).map(function (t) {
+          return t.replace(/^[(),']+|[(),']+$/g, '');
+        }).filter(function (t) {
+          return t.length > 2 && t !== 'and' && t !== 'or' && t !== 'not';
+        });
+        const scored = [];
+        const keys = Object.keys(cleanDocs);
+        for (let i = 0; i < keys.length; i++) {
+          const docName = keys[i];
+          const body = cleanDocs[docName];
+          let score = 0;
+          for (let j = 0; j < exactPhrases.length; j++) {
+            const phrase = exactPhrases[j];
+            let pos = body.indexOf(phrase);
+            let cnt = 0;
+            while (pos !== -1) { cnt++; pos = body.indexOf(phrase, pos + phrase.length); }
+            if (cnt > 0) score += 20.0 + 5.0 * cnt;
+          }
+          for (let k = 0; k < tokens.length; k++) {
+            const tok = tokens[k];
+            let pos = body.indexOf(tok);
+            let cnt = 0;
+            while (pos !== -1) { cnt++; pos = body.indexOf(tok, pos + tok.length); }
+            if (cnt > 0) score += 1.0 + Math.log(cnt + 1);
+          }
+          if (score > 0) scored.push([docName, Math.round(score * 100) / 100]);
+        }
+        scored.sort(function (a, b) { return b[1] - a[1]; });
+        return scored.slice(0, topK || 2);
+      }
+
+      function computeClientDiagnosticsJS(stagedDocs) {
+        const cleanDocs = {};
+        stagedDocs.forEach(function (d) { cleanDocs[d.filename] = cleanTextJS(d.content); });
+        const queries = [];
+        for (let i = 0; i < stagedDocs.length && queries.length < 5; i++) {
+          const doc = stagedDocs[i];
+          const body = cleanDocs[doc.filename];
+          const m = body.match(/(significant weakness[^\n.]{8,45})/) ||
+            body.match(/(minimum of [a-z0-9 ()]{4,35})/) ||
+            body.match(/(shall [a-z0-9 ]{10,45})/) ||
+            body.match(/([a-z0-9]{4,}\s+[a-z0-9]{4,}\s+[a-z0-9]{4,}\s+[a-z0-9]{4,})/);
+          if (!m) continue;
+          const phrase = m[1].trim();
+          const words = phrase.split(' ').filter(function (w) { return w.length > 3; });
+          const keyA = words[0] || 'evaluation';
+          const keyB = words.length > 1 ? words[words.length - 1] : 'proposal';
+          queries.push({
+            id: 'Q' + (queries.length + 1) + '_' + doc.filename.replace(/\.[^.]+$/, '').toUpperCase().replace(/[^A-Z0-9]/g, '_').slice(0, 18),
+            category: 'Corpus Evidence (' + doc.filename + ')',
+            target_docs: [doc.filename],
+            target_phrase: phrase,
+            naive_query: 'Did the contracting agency act improperly or unfairly in this procurement?',
+            ui_query: (keyA + ' ' + keyB + ' ' + words.slice(1, 3).join(' ')).trim(),
+            optimized_query: '"' + phrase.slice(0, 32).trim() + '" ' + keyA + ' ' + keyB
+          });
+        }
+        const total = queries.length;
+        let nHits = 0, uHits = 0, oHits = 0;
+        const details = queries.map(function (q) {
+          const rn = searchDocsJS(cleanDocs, q.naive_query, 2);
+          const ru = searchDocsJS(cleanDocs, q.ui_query, 2);
+          const ro = searchDocsJS(cleanDocs, q.optimized_query, 2);
+          const isHit = function (res) {
+            return res.some(function (r) {
+              return q.target_docs.indexOf(r[0]) !== -1 && (cleanDocs[r[0]] || '').indexOf(q.target_phrase) !== -1;
+            });
+          };
+          const hn = isHit(rn), hu = isHit(ru), ho = isHit(ro);
+          if (hn) nHits++;
+          if (hu) uHits++;
+          if (ho) oHits++;
+          return {
+            query_id: q.id,
+            category: q.category,
+            target_docs: q.target_docs,
+            optimized_query: q.optimized_query,
+            hit_naive: hn,
+            hit_ui: hu,
+            hit_opt: ho
+          };
+        });
+        const denom = total || 1;
+        return {
+          naive: { hits: nHits, total: total, accuracy: total ? Math.round((nHits / denom) * 1000) / 10 : 0.0 },
+          ui_direct: { hits: uHits, total: total, accuracy: total ? Math.round((uHits / denom) * 1000) / 10 : 0.0 },
+          optimized: { hits: oHits, total: total, accuracy: total ? Math.round((oHits / denom) * 1000) / 10 : 0.0 },
+          details: details
+        };
+      }
+
+      function extractFactorRatingsJS(text, protName, awdName, factors) {
+        const pRatings = {};
+        const aRatings = {};
+        const pTok = (protName || '').toLowerCase().split(/\s+/)[0].replace(/[,.*]/g, '');
+        const aTok = (awdName || '').toLowerCase().split(/\s+/)[0].replace(/[,.*]/g, '');
+        const lines = String(text || '').split('\n');
+        for (let i = 0; i < lines.length - 1; i++) {
+          const ln = lines[i].trim();
+          const sep = lines[i + 1].trim();
+          if (ln.startsWith('|') && ln.endsWith('|') && /^\|[\s:\-\|]+\|$/.test(sep)) {
+            const headers = ln.replace(/^\||\|$/g, '').split('|').map(function (c) { return c.replace(/\*+/g, '').trim(); });
+            for (let r = i + 2; r < lines.length; r++) {
+              const rln = lines[r].trim();
+              if (!rln.startsWith('|') || !rln.endsWith('|')) break;
+              const vals = rln.replace(/^\||\|$/g, '').split('|').map(function (c) { return c.replace(/\*+/g, '').trim(); });
+              const rowLow = (vals[0] || '').toLowerCase();
+              const isProt = pTok && rowLow.indexOf(pTok) !== -1;
+              const isAwd = aTok && rowLow.indexOf(aTok) !== -1;
+              if (!isProt && !isAwd) continue;
+              const target = isProt ? pRatings : aRatings;
+              headers.forEach(function (h, ci) {
+                const fm = h.match(/Factor\s*(\d+)/i);
+                if (fm && !/price|cost/i.test(h) && vals[ci]) {
+                  const fid = 'Factor ' + fm[1];
+                  if (!target[fid]) target[fid] = vals[ci];
+                }
+              });
+            }
+          }
+        }
+        lines.forEach(function (line) {
+          const clean = line.replace(/\*+/g, '');
+          const fm = clean.match(/Factor\s*(\d+)\)?\s*[:\-]\s*(?:Rating:\s*)?([A-Za-z\s()]+)/i);
+          if (!fm) return;
+          const fid = 'Factor ' + fm[1];
+          const val = fm[2].split('(')[0].trim();
+          const low = clean.toLowerCase();
+          if (pTok && low.indexOf(pTok) !== -1 && !pRatings[fid]) pRatings[fid] = val;
+          else if (aTok && low.indexOf(aTok) !== -1 && !aRatings[fid]) aRatings[fid] = val;
+        });
+        factors.forEach(function (f) {
+          if (!pRatings[f.id]) pRatings[f.id] = 'N/A';
+          if (!aRatings[f.id]) aRatings[f.id] = 'N/A';
+        });
+        return { prot: pRatings, awd: aRatings };
       }
 
       function runClientSideAudit(stagedDocs) {
@@ -2666,12 +2943,12 @@
         const protPrice = ovProtPrice ||
           parseDollarJS((pPropText.match(/Price[^:\n]*:\s*([^\n]+)/i) || [])[1]) ||
           parseDollarJS((debText.match(/Protester[^\n]*Price[^:\n]*:\s*([^\n]+)/i) || [])[1]) ||
-          94500000;
+          0;
 
         const awdPrice = ovAwdPrice ||
           parseDollarJS((aPropText.match(/Price[^:\n]*:\s*([^\n]+)/i) || [])[1]) ||
           parseDollarJS((ssddText.match(/amount\s+of\s+(\$[0-9,]+(?:\.[0-9]+)?(?:\s*M)?)/i) || [])[1]) ||
-          82200000;
+          0;
 
         // Extract Factors
         const factors = [];
@@ -2716,7 +2993,7 @@
         // Dynamic 8-Ground Detection & Compliance Rows
         const grounds = [];
         const complianceRows = [];
-        const numerals = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII'];
+        const nextCountId = function () { return 'COUNT ' + toRomanJS(grounds.length + 1); };
         const pShort = protName.split(' ')[0].replace(/,/g, '');
         const aShort = awdName.split(' ')[0].replace(/,/g, '');
 
@@ -2726,7 +3003,7 @@
           const feat = unstatedM ? unstatedM[1].trim() : 'undisclosed technical feature';
           const cite = findCite('Significant Weakness|unstated|did not propose');
           grounds.push({
-            count_id: 'COUNT ' + numerals[grounds.length],
+            count_id: nextCountId(),
             title: 'Unstated Evaluation Criteria in Factor 1 (' + factors[0].name + ')',
             category_code: 'GR-01',
             far_citation: 'FAR 15.303(a)(2), FAR 15.305(a)',
@@ -2754,7 +3031,7 @@
           const aY = awdYrsM ? awdYrsM[1] : '< Min';
           const cite = findCite('years|certification|waived|shortage');
           grounds.push({
-            count_id: 'COUNT ' + numerals[grounds.length],
+            count_id: nextCountId(),
             title: 'Improper Waiver of Mandatory Key Personnel Qualifications (' + (factors[1] ? factors[1].id : 'Factor 2') + ')',
             category_code: 'GR-03',
             far_citation: 'FAR 15.206, FAR 15.305',
@@ -2783,7 +3060,7 @@
           if (awdS < reqS) {
             const cite = findCite(awdS.toFixed(2) + '%|SLA|uptime');
             grounds.push({
-              count_id: 'COUNT ' + numerals[grounds.length],
+              count_id: nextCountId(),
               title: 'Acceptance of Non-Compliant Mandatory Technical SLA Threshold (Factor 1)',
               category_code: 'GR-03',
               far_citation: 'FAR 15.206, FAR 15.305',
@@ -2808,7 +3085,7 @@
         if (/disparate treatment|identical feature|unequal evaluation|praised awardee.*penalized protester/i.test(allText) && !grounds.some(function (g) { return g.category_code === 'GR-02'; })) {
           const cite = findCite('disparate|identical|unequal');
           grounds.push({
-            count_id: 'COUNT ' + numerals[grounds.length],
+            count_id: nextCountId(),
             title: 'Disparate Treatment in Evaluation of Substantially Identical Proposal Features',
             category_code: 'GR-02',
             far_citation: 'FAR 1.102-2(c)(3), FAR 15.305',
@@ -2827,7 +3104,7 @@
         if (/non-relevant|commercial retail|retail storefront|lacked required.*relevance|smaller than.*threshold/i.test(allText)) {
           const cite = findCite('Past Performance|Relevance|commercial');
           grounds.push({
-            count_id: 'COUNT ' + numerals[grounds.length],
+            count_id: nextCountId(),
             title: 'Unreasonable Past Performance Relevance Evaluation (' + (factors[2] ? factors[2].id : 'Factor 3') + ')',
             category_code: 'GR-04',
             far_citation: 'FAR 15.305(a)(2)',
@@ -2851,7 +3128,7 @@
         if (stagedDocs.some(function (d) { return d.role === 'discussions'; }) || /evaluation notice|unequal discussions|misleading discussions|far 15\.306/i.test(allText)) {
           const cite = findCite('Evaluation Notice|discussion|15\\.306');
           grounds.push({
-            count_id: 'COUNT ' + numerals[grounds.length],
+            count_id: nextCountId(),
             title: 'Misleading and Unequal Discussions Under FAR 15.306(d)',
             category_code: 'GR-06',
             far_citation: 'FAR 15.306(d), FAR 15.307',
@@ -2875,7 +3152,7 @@
         if (stagedDocs.some(function (d) { return d.role === 'oci'; }) || /unequal access to information|biased ground rules|impaired objectivity|unmitigated oci/i.test(allText)) {
           const cite = findCite('OCI|conflict of interest|unequal access|biased ground|impaired objectivity');
           grounds.push({
-            count_id: 'COUNT ' + numerals[grounds.length],
+            count_id: nextCountId(),
             title: 'Unmitigated Organizational Conflict of Interest (FAR Subpart 9.5)',
             category_code: 'GR-07',
             far_citation: 'FAR 9.504, FAR 9.505',
@@ -2894,7 +3171,7 @@
         if (stagedDocs.some(function (d) { return d.role === 'cost_realism'; }) || /price realism|cost realism|unrealistically low|15\.404-1\(d\)/i.test(allText)) {
           const cite = findCite('realism|15\\.404-1|labor rate');
           grounds.push({
-            count_id: 'COUNT ' + numerals[grounds.length],
+            count_id: nextCountId(),
             title: 'Defective Cost / Price Realism Evaluation (FAR 15.404-1(d))',
             category_code: 'GR-08',
             far_citation: 'FAR 15.404-1(d)',
@@ -2915,10 +3192,10 @@
         }
 
         // 9. Best Value Tradeoff (GR-05)
-        if (/best value|tradeoff|15\.308/i.test(allText) && (grounds.length > 0 || protPrice !== awdPrice)) {
+        if (/best value|tradeoff|15\.308/i.test(allText) && (grounds.length > 0 || (protPrice > 0 && awdPrice > 0 && protPrice !== awdPrice))) {
           const cite = findCite('tradeoff|best value|15\\.308|price premium');
           grounds.push({
-            count_id: 'COUNT ' + numerals[grounds.length],
+            count_id: nextCountId(),
             title: 'Defective Best Value Cost-Technical Tradeoff Decision (FAR 15.308)',
             category_code: 'GR-05',
             far_citation: 'FAR 15.308, FAR 15.101-1',
@@ -2962,34 +3239,17 @@
           };
         });
 
-        // Build Dynamic Corpus Search Retrieval Diagnostics
-        const diagDetails = stagedDocs.slice(0, 5).map(function (doc, idxD) {
-          const clean = doc.content.replace(/[*_#`]/g, ' ').replace(/\s+/g, ' ').trim();
-          const words = clean.split(' ').filter(function (w) { return w.length > 4; });
-          const phrase = words.slice(2, 6).join(' ') || doc.filename;
-          return {
-            query_id: 'Q' + (idxD + 1) + '_' + doc.role.toUpperCase().slice(0, 12),
-            category: doc.role_label,
-            target_docs: [doc.filename],
-            optimized_query: '"' + phrase + '" ' + pShort + ' ' + aShort,
-            hit_naive: idxD === stagedDocs.length - 1,
-            hit_ui: true,
-            hit_opt: true
-          };
-        });
-        const naiveHits = diagDetails.filter(function (d) { return d.hit_naive; }).length;
-        const totQ = Math.max(1, diagDetails.length);
+        // Build Genuine Client-Side Search Retrieval Diagnostics
+        const clientDiag = computeClientDiagnosticsJS(stagedDocs);
 
-        const debRecv = parseFlexDateJS((debText.match(/DEBRIEFING DELIVERY\*?\*?\s*:\s*([^\n]+)/i) || [])[1]) || ovDebEnd || '2026-08-10';
-        const debConc = ovDebEnd || parseFlexDateJS((debText.match(/(?:delivered|concluded)[^\n]*?(?:by|on|:)\s*([^\n.]+)/i) || [])[1]) || debRecv;
+        const ovDebIso = parseFlexDateJS(ovDebEnd);
+        const debRecv = parseFlexDateJS((debText.match(/DEBRIEFING DELIVERY\*?\*?\s*:\s*([^\n]+)/i) || [])[1]) || ovDebIso;
+        const debConc = ovDebIso || parseFlexDateJS((debText.match(/(?:delivered|concluded)[^\n]*?(?:by|on|:)\s*([^\n.]+)/i) || [])[1]) || debRecv;
         const deadlines = calcDeadlinesJS(debRecv, debConc);
 
-        const factorRatingsProt = {};
-        const factorRatingsAwd = {};
-        factors.forEach(function (f, fi) {
-          factorRatingsProt[f.id] = fi === 0 && grounds.some(function (g) { return g.category_code === 'GR-01'; }) ? 'Acceptable' : 'Outstanding';
-          factorRatingsAwd[f.id] = fi === 0 ? 'Good' : 'Acceptable';
-        });
+        const extractedRatings = extractFactorRatingsJS(tetText + '\n' + ssddText + '\n' + debText, protName, awdName, factors);
+        const factorRatingsProt = extractedRatings.prot;
+        const factorRatingsAwd = extractedRatings.awd;
 
         return {
           system_theme: AppState.data.system_theme || 'light',
@@ -3006,7 +3266,7 @@
               awardee: { name: awdName, short_name: aShort, role: 'Awardee', evaluated_price: awdPrice, factor_ratings: factorRatingsAwd }
             },
             timeline: {
-              rfp_issued: parseFlexDateJS((rfpText.match(/Date Issued\*?\*?\s*:\s*([^\n]+)/i) || [])[1]) || '2026-05-01',
+              rfp_issued: parseFlexDateJS((rfpText.match(/Date Issued\*?\*?\s*:\s*([^\n]+)/i) || [])[1]),
               ssdd_award: parseFlexDateJS((ssddText.match(/Date\*?\*?\s*:\s*([^\n]+)/i) || [])[1]) || debRecv
             },
             compliance_rows: complianceRows,
@@ -3025,12 +3285,7 @@
           grounds: grounds,
           taxonomy_audit: taxonomyAudit,
           deadlines: deadlines,
-          search_diagnostics: {
-            naive: { hits: naiveHits, total: diagDetails.length, accuracy: (naiveHits / totQ) * 100 },
-            ui_direct: { hits: diagDetails.length, total: diagDetails.length, accuracy: 100.0 },
-            optimized: { hits: diagDetails.length, total: diagDetails.length, accuracy: 100.0 },
-            details: diagDetails
-          }
+          search_diagnostics: clientDiag
         };
       }
 
@@ -3132,16 +3387,29 @@
 
         // Try server /api/analyze if served by build_dashboard.py --serve, else pure client-side JS engine
         if (window.location.protocol.startsWith('http')) {
+          const uiOverrides = {
+            solicitation_id: document.getElementById('override-sol-id').value.trim(),
+            debriefing_concluded: document.getElementById('override-debrief-end').value.trim(),
+            protester_name: document.getElementById('override-prot-name').value.trim(),
+            protester_price: document.getElementById('override-prot-price').value.trim(),
+            awardee_name: document.getElementById('override-awd-name').value.trim(),
+            awardee_price: document.getElementById('override-awd-price').value.trim()
+          };
           try {
             const resp = await fetch('/api/analyze', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ documents: AppState.stagedDocs })
+              body: JSON.stringify({ documents: AppState.stagedDocs, overrides: uiOverrides })
             });
             if (resp.ok) {
               const payload = await resp.json();
               window.updateDashboardData(payload);
               statusEl.textContent = 'Audited via Python server engine (' + payload.grounds.length + ' counts).';
+              return;
+            }
+            if (resp.status >= 400 && resp.status < 500 && resp.status !== 404 && resp.status !== 405) {
+              const errBody = await resp.json().catch(function () { return {}; });
+              statusEl.textContent = 'Validation error: ' + (errBody.error || ('HTTP ' + resp.status));
               return;
             }
           } catch (_) {}

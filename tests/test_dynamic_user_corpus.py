@@ -252,9 +252,12 @@ class TestDashboardAndRepositoryStandards(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(ROOT_DIR, "prd.md")))
 
     def test_relative_paths_and_ascii_encoding(self):
-        skip_dirs = {".git", "__pycache__", ".pytest_cache"}
+        skip_dirs = {".git", "__pycache__", ".pytest_cache", ".venv", "venv", "build", "dist"}
         for dirpath, dirnames, filenames in os.walk(ROOT_DIR):
-            dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+            dirnames[:] = [
+                d for d in dirnames
+                if d not in skip_dirs and not d.endswith(".egg-info")
+            ]
             for fn in filenames:
                 fp = os.path.join(dirpath, fn)
                 with open(fp, "r", encoding="utf-8") as f:

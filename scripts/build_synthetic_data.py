@@ -285,8 +285,16 @@ Under 4 C.F.R. 21.2(a)(2) and FAR 15.506:
 - A protest to the Government Accountability Office (GAO) will be timely if filed within five (5) days after the debriefing date to invoke the automatic stay of performance (CICA stay under 31 U.S.C. 3553(d)(4)), or within ten (10) days of when the basis of protest is known.
 """
 
-for path, content in files.items():
-    with open(path, 'w', encoding='utf-8') as f:
-        f.write(content.strip() + '\n')
-    print(f'Wrote: {path}')
-print('All synthetic data files rebuilt cleanly.')
+def main() -> None:
+    for path, content in files.items():
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(content.strip() + '\n')
+        print(f'Wrote: {path}')
+    print('All synthetic data files rebuilt cleanly.')
+
+
+if __name__ == '__main__':
+    main()

@@ -23,14 +23,31 @@ if ROOT_DIR not in sys.path:
 
 from scripts.corpus_indexer import (
     ProcurementCorpusIndexer,
+    configure_safe_stdio,
     find_line_citation,
     format_currency,
     format_compact_currency,
     parse_dollar_amount,
+    resolve_cli_data_dir,
 )
 
 
-ROMAN_NUMERALS = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII"]
+def _to_roman(num: int) -> str:
+    """Converts a positive integer to a Roman numeral."""
+    if num <= 0:
+        return str(num)
+    pairs = (
+        (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"),
+        (100, "C"), (90, "XC"), (50, "L"), (40, "XL"),
+        (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I"),
+    )
+    out: List[str] = []
+    rem = num
+    for val, sym in pairs:
+        while rem >= val:
+            out.append(sym)
+            rem -= val
+    return "".join(out)
 
 TAXONOMY_CATALOG: List[Dict[str, str]] = [
     {
@@ -88,10 +105,28 @@ class TimelinessCalculator:
     """Calculates statutory filing deadlines and CICA automatic stay windows."""
 
     @staticmethod
-    def calculate_deadlines(debriefing_date_str: str, answers_delivered_str: Optional[str] = None) -> Dict[str, Any]:
+    def calculate_deadlines(
+        debriefing_date_str: Optional[str],
+        answers_delivered_str: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if not debriefing_date_str and not answers_delivered_str:
+            return {
+                "debriefing_received": "Not Provided",
+                "debriefing_concluded": "Not Provided",
+                "debriefing_received_iso": None,
+                "debriefing_concluded_iso": None,
+                "cica_stay_deadline": "Not Provided",
+                "cica_stay_iso": None,
+                "gao_statutory_deadline": "Not Provided",
+                "gao_statutory_iso": None,
+                "cica_stay_days_remaining": "Not Provided",
+                "is_timely": False,
+            }
         fmt = "%Y-%m-%d"
-        debrief_start = datetime.strptime(debriefing_date_str, fmt)
-        debrief_concluded = datetime.strptime(answers_delivered_str, fmt) if answers_delivered_str else debrief_start
+        start_str = debriefing_date_str or answers_delivered_str
+        end_str = answers_delivered_str or start_str
+        debrief_start = datetime.strptime(start_str, fmt)
+        debrief_concluded = datetime.strptime(end_str, fmt)
 
         # CICA Automatic Stay: 5 calendar days after debriefing concluded (31 U.S.C. 3553(d)(4))
         cica_stay_deadline = debrief_concluded + timedelta(days=5)
@@ -192,23 +227,24 @@ class BidProtestAnalyzer:
         self.procurement_index: Dict[str, Any] = {}
         self.grounds: List[ProtestGround] = []
         self.taxonomy_audit: List[Dict[str, Any]] = []
+        self._investigated: bool = False
 
     def load_corpus(self) -> None:
         """Loads and indexes all supported procurement files in data_dir / file_paths."""
-        if self.data_dir and not os.path.exists(self.data_dir) and not self.file_paths:
-            raise FileNotFoundError(f"Directory '{self.data_dir}' does not exist.")
         self.corpus_files = self.indexer.load_documents()
         self.procurement_index = self.indexer.extract_evaluation_matrix()
 
-        if self.index_override_path and os.path.isfile(self.index_override_path):
-            with open(self.index_override_path, "r", encoding="utf-8") as f:
+        if self.index_override_path is not None:
+            if not str(self.index_override_path).strip() or not os.path.isfile(self.index_override_path):
+                raise FileNotFoundError(f"--index-json file not found: {self.index_override_path!r}")
+            with open(self.index_override_path, "r", encoding="utf-8-sig") as f:
                 override_idx = json.load(f)
-            if isinstance(override_idx, dict):
-                self.procurement_index.update(override_idx)
+            if not isinstance(override_idx, dict):
+                raise ValueError(f"--index-json must be a JSON object, got {type(override_idx).__name__}")
+            self.procurement_index.update(override_idx)
 
     def _next_count_id(self, current_len: int) -> str:
-        numeral = ROMAN_NUMERALS[current_len] if current_len < len(ROMAN_NUMERALS) else str(current_len + 1)
-        return f"COUNT {numeral}"
+        return f"COUNT {_to_roman(current_len + 1)}"
 
     def run_investigation(self) -> List[ProtestGround]:
         """Executes dynamic cross-examination across all 8 GAO protest categories."""
@@ -216,31 +252,42 @@ class BidProtestAnalyzer:
             self.load_corpus()
 
         prebuilt = None
-        if self.grounds_override_path and os.path.isfile(self.grounds_override_path):
-            with open(self.grounds_override_path, "r", encoding="utf-8") as f:
+        if self.grounds_override_path is not None:
+            if not str(self.grounds_override_path).strip() or not os.path.isfile(self.grounds_override_path):
+                raise FileNotFoundError(f"--grounds-json file not found: {self.grounds_override_path!r}")
+            with open(self.grounds_override_path, "r", encoding="utf-8-sig") as f:
                 prebuilt = json.load(f)
+            if not isinstance(prebuilt, list):
+                raise ValueError(f"--grounds-json must be a JSON array, got {type(prebuilt).__name__}")
         elif "prebuilt_grounds" in self.indexer.structured_overrides:
             prebuilt = self.indexer.structured_overrides["prebuilt_grounds"]
+            if not isinstance(prebuilt, list):
+                raise ValueError(f"prebuilt_grounds must be a JSON array, got {type(prebuilt).__name__}")
 
-        if prebuilt and isinstance(prebuilt, list):
-            self.grounds = [
-                ProtestGround(
-                    count_id=item.get("count_id", self._next_count_id(idx)),
-                    title=item["title"],
-                    category_code=item["category_code"],
-                    far_citation=item["far_citation"],
-                    gao_precedent=item["gao_precedent"],
-                    factual_basis=item["factual_basis"],
-                    agency_error=item["agency_error"],
-                    prejudice_analysis=item["prejudice_analysis"],
-                    agency_defense_rebuttal=item["agency_defense_rebuttal"],
-                    viability_score=int(item.get("viability_score", 90)),
-                    target_factor=item.get("target_factor", "Factor 1"),
-                    source_citations=item.get("source_citations", []),
+        if prebuilt is not None:
+            self.grounds = []
+            for idx, item in enumerate(prebuilt):
+                if not isinstance(item, dict):
+                    raise ValueError(f"--grounds-json entry {idx} must be a JSON object, got {type(item).__name__}")
+                if int(item.get("viability_score", 90)) < 80:
+                    continue
+                self.grounds.append(
+                    ProtestGround(
+                        count_id=item.get("count_id", self._next_count_id(len(self.grounds))),
+                        title=item["title"],
+                        category_code=item["category_code"],
+                        far_citation=item["far_citation"],
+                        gao_precedent=item["gao_precedent"],
+                        factual_basis=item["factual_basis"],
+                        agency_error=item["agency_error"],
+                        prejudice_analysis=item["prejudice_analysis"],
+                        agency_defense_rebuttal=item["agency_defense_rebuttal"],
+                        viability_score=int(item.get("viability_score", 90)),
+                        target_factor=item.get("target_factor", "Factor 1"),
+                        source_citations=item.get("source_citations", []),
+                    )
                 )
-                for idx, item in enumerate(prebuilt)
-                if int(item.get("viability_score", 90)) >= 80
-            ]
+            self._investigated = True
             self._build_taxonomy_summary()
             return self.grounds
 
@@ -608,6 +655,7 @@ class BidProtestAnalyzer:
                 )
             )
 
+        self._investigated = True
         self._build_taxonomy_summary()
         return self.grounds
 
@@ -634,13 +682,13 @@ class BidProtestAnalyzer:
         if not self.procurement_index:
             self.load_corpus()
         deb = self.procurement_index.get("debriefing", {})
-        recv = deb.get("received_date") or "2026-08-10"
-        ans = deb.get("answers_delivered") or recv
+        recv = deb.get("received_date") or None
+        ans = deb.get("answers_delivered") or None
         return TimelinessCalculator.calculate_deadlines(recv, ans)
 
     def generate_report(self, output_file: Optional[str] = None) -> str:
         """Generates the dynamic Master Bid Protest Audit Report from parsed corpus data."""
-        if not self.grounds:
+        if not self._investigated:
             self.run_investigation()
 
         idx = self.procurement_index
@@ -745,7 +793,9 @@ class BidProtestAnalyzer:
 
         report_content = "\n".join(report_lines)
 
-        if output_file:
+        if output_file is not None:
+            if not str(output_file).strip():
+                raise ValueError("--output must be a non-empty file path")
             os.makedirs(os.path.dirname(os.path.abspath(output_file)), exist_ok=True)
             with open(output_file, "w", encoding="utf-8") as f:
                 f.write(report_content)
@@ -755,8 +805,9 @@ class BidProtestAnalyzer:
 
 
 def main() -> None:
+    configure_safe_stdio()
     parser = argparse.ArgumentParser(description="Bid Protest Architect Dynamic CLI")
-    parser.add_argument("--data", default="synthetic_data", help="Directory or file containing procurement corpus")
+    parser.add_argument("--data", default=None, help="Directory or file containing procurement corpus (default: synthetic_data)")
     parser.add_argument("--files", nargs="*", default=[], help="Additional explicit procurement files to analyze")
     parser.add_argument("--grounds-json", default=None, help="Optional JSON file with validated protest grounds")
     parser.add_argument("--index-json", default=None, help="Optional JSON file overriding procurement metadata")
@@ -765,9 +816,17 @@ def main() -> None:
     parser.add_argument("--verbose", action="store_true", help="Print full report to stdout")
 
     args = parser.parse_args()
+    if not args.output or not args.output.strip():
+        parser.error("--output must be a non-empty file path")
+    if not args.json_output or not args.json_output.strip():
+        parser.error("--json-output must be a non-empty file path")
+    try:
+        target_dir = resolve_cli_data_dir(args.data, args.files)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     analyzer = BidProtestAnalyzer(
-        data_dir=args.data,
+        data_dir=target_dir,
         file_paths=args.files,
         grounds_override_path=args.grounds_json,
         index_override_path=args.index_json,

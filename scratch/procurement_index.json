@@ -149,20 +149,6 @@
             "years": 6.0,
             "certifications": "",
             "lacks_mandatory_certs": false
-          },
-          {
-            "role": "1 Reference 1",
-            "candidate": "Retail Storefront Portal - E-Commerce Web Catalog Optimization",
-            "years": null,
-            "certifications": "",
-            "lacks_mandatory_certs": false
-          },
-          {
-            "role": "2 Reference 2",
-            "candidate": "State Department of Motor Vehicles - Web Portal",
-            "years": null,
-            "certifications": "",
-            "lacks_mandatory_certs": false
           }
         ],
         "references": [
@@ -285,36 +271,6 @@
       "source_cite": "proposal_nexus_awardee.md:L27"
     },
     {
-      "id": "CMP-07",
-      "factor": "Factor 2",
-      "requirement": "1 Reference 1",
-      "clause_ref": "RFP L.4.4",
-      "weight_rank": 2,
-      "threshold": ">= 10 yrs",
-      "protester_value": "Compliant",
-      "awardee_value": "N/A",
-      "variance": "Exceeds",
-      "tet_disposition": "Verified",
-      "status": "PASS",
-      "category_code": "NOMINAL",
-      "source_cite": "proposal_nexus_awardee.md:L34"
-    },
-    {
-      "id": "CMP-08",
-      "factor": "Factor 2",
-      "requirement": "2 Reference 2",
-      "clause_ref": "RFP L.4.5",
-      "weight_rank": 2,
-      "threshold": ">= 5 yrs",
-      "protester_value": "Compliant",
-      "awardee_value": "N/A",
-      "variance": "Exceeds",
-      "tet_disposition": "Verified",
-      "status": "PASS",
-      "category_code": "NOMINAL",
-      "source_cite": "technical_evaluation_report.md:L43"
-    },
-    {
       "id": "CMP-PP1",
       "factor": "Factor 3",
       "requirement": "Past Performance Ref #1 Scope & Value",
@@ -323,7 +279,7 @@
       "threshold": ">= $50.00M",
       "protester_value": "$91.20M",
       "awardee_value": "$3.20M",
-      "variance": "$-46.80M (15.6x smaller)",
+      "variance": "-$46.80M (15.6x smaller)",
       "tet_disposition": "Rated Satisfactory Despite Non-Relevance",
       "status": "CRITICAL",
       "category_code": "GR-04",
@@ -338,7 +294,7 @@
       "threshold": ">= $50.00M",
       "protester_value": "$64.50M",
       "awardee_value": "$8.50M",
-      "variance": "$-41.50M (5.9x smaller)",
+      "variance": "-$41.50M (5.9x smaller)",
       "tet_disposition": "Rated Satisfactory Despite Non-Relevance",
       "status": "WARNING",
       "category_code": "GR-04",
@@ -353,7 +309,7 @@
       "threshold": "Non-Price >> Price",
       "protester_value": "$94.50M",
       "awardee_value": "$82.20M",
-      "variance": "$-12.30M (-13.02%)",
+      "variance": "-$12.30M (-13.02%)",
       "tet_disposition": "Mechanical LPTA Conversion",
       "status": "CRITICAL",
       "category_code": "GR-05",

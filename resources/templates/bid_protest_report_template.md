@@ -1,3 +1,4 @@
+<!-- Reference structural template aligned with scripts/bid_protest_analyzer.py -->
 # MASTER BID PROTEST AUDIT REPORT
 **Procurement**: [Insert Solicitation Title & Number]  
 **Issuing Agency**: [Insert Agency Name]  
@@ -32,7 +33,7 @@
 
 ## 3. Validated Grounds for Protest
 
-### Ground I: [Title of Ground, e.g., Unstated Evaluation Criteria in Factor 1]
+### COUNT I: [Title of Count, e.g., Unstated Evaluation Criteria in Factor 1]
 - **Ground Classification**: [GR-01: Unstated Evaluation Criteria / GR-02: Disparate Treatment / etc.]
 - **Legal Authority**: [FAR Citation, e.g., FAR 15.303(a)(2), FAR 15.305(a)]
 - **Governing GAO Decision**: [GAO Decision B-XXXXXX - Legal Principle]

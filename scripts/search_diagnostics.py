@@ -21,7 +21,12 @@ ROOT_DIR = os.path.abspath(os.path.join(SCRIPT_DIR, ".."))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from scripts.corpus_indexer import extract_text_from_file, SUPPORTED_EXTENSIONS
+from scripts.corpus_indexer import (
+    configure_safe_stdio,
+    discover_corpus_files,
+    extract_text_from_file,
+    resolve_cli_data_dir,
+)
 
 BENCHMARK_QUERIES = [
     {
@@ -90,21 +95,11 @@ class LocalCorpusEngine:
         self.load_corpus()
 
     def load_corpus(self) -> None:
-        candidates: List[Tuple[str, str]] = []
-        if self.data_dir and os.path.exists(self.data_dir):
-            if os.path.isfile(self.data_dir):
-                candidates.append((os.path.basename(self.data_dir), self.data_dir))
-            else:
-                for f in sorted(os.listdir(self.data_dir)):
-                    full = os.path.join(self.data_dir, f)
-                    if os.path.isfile(full) and f.lower().endswith(SUPPORTED_EXTENSIONS) and not f.lower().startswith("readme"):
-                        candidates.append((f, full))
-        for fp in self.file_paths:
-            if os.path.isfile(fp) and fp.lower().endswith(SUPPORTED_EXTENSIONS):
-                candidates.append((os.path.basename(fp), fp))
+        candidates = discover_corpus_files(self.data_dir, self.file_paths)
+        non_readme_count = sum(1 for name, _ in candidates if not os.path.basename(name).lower().startswith("readme"))
 
         for name, full in candidates:
-            if name.lower().endswith(".json"):
+            if os.path.basename(name).lower().startswith("readme") and non_readme_count > 0:
                 continue
             raw = extract_text_from_file(full)
             self.documents[name] = raw
@@ -141,6 +136,9 @@ class LocalCorpusEngine:
 
 def build_dynamic_queries(engine: LocalCorpusEngine) -> List[Dict[str, Any]]:
     """Synthesizes corpus-specific retrieval queries when running on custom user documents."""
+    if not engine.documents:
+        return []
+
     canonical_targets_present = all(
         any(t in engine.documents for t in q["target_docs"]) for q in BENCHMARK_QUERIES
     )
@@ -162,7 +160,7 @@ def build_dynamic_queries(engine: LocalCorpusEngine) -> List[Dict[str, Any]]:
         key_a = words[0] if words else "evaluation"
         key_b = words[-1] if len(words) > 1 else "proposal"
         queries.append({
-            "id": f"Q{idx}_{re.sub(r'[^A-Z0-9]', '_', os.path.splitext(doc_name)[0].upper())[:18]}",
+            "id": f"Q{idx}_{re.sub(r'[^A-Z0-9]', '_', os.path.splitext(os.path.basename(doc_name))[0].upper())[:18]}",
             "category": f"Corpus Evidence ({doc_name})",
             "target_docs": [doc_name],
             "target_phrase": target_phrase,
@@ -172,35 +170,33 @@ def build_dynamic_queries(engine: LocalCorpusEngine) -> List[Dict[str, Any]]:
         })
         if len(queries) >= 5:
             break
-    return queries or BENCHMARK_QUERIES
+    return queries
 
 
-def run_diagnostics(
-    data_dir: str,
-    file_paths: Optional[List[str]] = None,
-) -> Dict[str, Any]:
-    """Runs comparative retrieval benchmarks across Naive, Keyword, and Optimized queries."""
-    engine = LocalCorpusEngine(data_dir=data_dir, file_paths=file_paths)
+def evaluate_diagnostics(engine: LocalCorpusEngine, top_k: int = 2) -> Dict[str, Any]:
+    """Evaluates Naive, Direct Keyword, and Optimized retrieval symmetrically at top_k."""
     active_queries = build_dynamic_queries(engine)
-    total = max(len(active_queries), 1)
+    total = len(active_queries)
     results: Dict[str, Any] = {
-        "naive": {"hits": 0, "total": len(active_queries), "accuracy": 0.0},
-        "ui_direct": {"hits": 0, "total": len(active_queries), "accuracy": 0.0},
-        "optimized": {"hits": 0, "total": len(active_queries), "accuracy": 0.0},
+        "naive": {"hits": 0, "total": total, "accuracy": 0.0},
+        "ui_direct": {"hits": 0, "total": total, "accuracy": 0.0},
+        "optimized": {"hits": 0, "total": total, "accuracy": 0.0},
         "details": [],
     }
+    if total == 0:
+        return results
 
     for q in active_queries:
         target_docs = q["target_docs"]
         target_phrase = clean_text(q["target_phrase"])
 
-        res_naive = engine.search(q["naive_query"], top_k=2)
-        hit_naive = any(r[0] in target_docs and target_phrase in engine.clean_docs.get(r[0], "") for r in res_naive[:1])
+        res_naive = engine.search(q["naive_query"], top_k=top_k)
+        hit_naive = any(r[0] in target_docs and target_phrase in engine.clean_docs.get(r[0], "") for r in res_naive)
 
-        res_ui = engine.search(q["ui_query"], top_k=2)
+        res_ui = engine.search(q["ui_query"], top_k=top_k)
         hit_ui = any(r[0] in target_docs and target_phrase in engine.clean_docs.get(r[0], "") for r in res_ui)
 
-        res_opt = engine.search(q["optimized_query"], top_k=2)
+        res_opt = engine.search(q["optimized_query"], top_k=top_k)
         hit_opt = any(r[0] in target_docs and target_phrase in engine.clean_docs.get(r[0], "") for r in res_opt)
 
         if hit_naive:
@@ -232,6 +228,15 @@ def run_diagnostics(
     return results
 
 
+def run_diagnostics(
+    data_dir: Optional[str],
+    file_paths: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Runs comparative retrieval benchmarks across Naive, Keyword, and Optimized queries."""
+    engine = LocalCorpusEngine(data_dir=data_dir, file_paths=file_paths)
+    return evaluate_diagnostics(engine)
+
+
 def print_diagnostic_report(results: Dict[str, Any]) -> None:
     print("=" * 80)
     print("SEARCH DIAGNOSTICS & RETRIEVAL COMPARISON REPORT")
@@ -253,13 +258,19 @@ def print_diagnostic_report(results: Dict[str, Any]) -> None:
 
 
 def main() -> None:
+    configure_safe_stdio()
     parser = argparse.ArgumentParser(description="Search Diagnostics & Accuracy Comparator")
-    parser.add_argument("--data", default="synthetic_data", help="Path to procurement dataset directory")
+    parser.add_argument("--data", default=None, help="Path to procurement dataset directory (default: synthetic_data)")
     parser.add_argument("--files", nargs="*", default=[], help="Additional explicit files")
     parser.add_argument("--json", action="store_true", help="Output results in JSON format")
 
     args = parser.parse_args()
-    results = run_diagnostics(args.data, args.files)
+    try:
+        target_dir = resolve_cli_data_dir(args.data, args.files)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    results = run_diagnostics(target_dir, args.files)
 
     if args.json:
         print(json.dumps(results, indent=2))

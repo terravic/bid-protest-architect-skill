@@ -75,7 +75,15 @@ def query_procurement_corpus(data_dir: str, query_text: str):
 | **Tradeoff Rationale** | *"Explain the SSA decision"* | `"Source Selection Authority" "tradeoff" "price premium" Nexus` |
 """
 
-for path, content in docs.items():
-    with open(path, 'w', encoding='utf-8') as f:
-        f.write(content.strip() + '\n')
-    print(f'Wrote: {path}')
+def main() -> None:
+    for path, content in docs.items():
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(content.strip() + '\n')
+        print(f'Wrote: {path}')
+
+
+if __name__ == '__main__':
+    main()

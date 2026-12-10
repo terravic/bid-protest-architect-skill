@@ -10,8 +10,10 @@ compliance matrices, and statutory debriefing timelines.
 
 import os
 import re
+import sys
 import csv
 import io
+import html
 import json
 import zlib
 import zipfile
@@ -20,10 +22,28 @@ import xml.etree.ElementTree as ET
 from datetime import datetime
 from typing import Dict, Any, List, Optional, Tuple
 
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+ROOT_DIR = os.path.abspath(os.path.join(SCRIPT_DIR, ".."))
+DEFAULT_DATA_DIR = os.path.join(ROOT_DIR, "synthetic_data")
 
 SUPPORTED_EXTENSIONS = (
     ".md", ".txt", ".json", ".csv", ".tsv", ".html", ".htm", ".xml", ".docx", ".pdf"
 )
+
+ROLE_LABELS: Dict[str, str] = {
+    "structured_bundle": "Structured Audit JSON",
+    "debriefing": "Post-Award Debriefing & Q&A",
+    "ssdd": "Source Selection Decision (SSDD)",
+    "tet_report": "TET Consensus Evaluation Report",
+    "solicitation": "Solicitation / RFP (Sections L & M)",
+    "discussions": "Discussions & Evaluation Notices",
+    "oci": "OCI Disclosure / Mitigation Record",
+    "cost_realism": "Cost / Price Realism Evaluation",
+    "awardee_proposal": "Awardee Proposal Submission",
+    "protester_proposal": "Protester Proposal Submission",
+    "offeror_proposal": "Offeror Proposal Submission",
+    "supplemental": "Supplemental Procurement Record",
+}
 
 MONTH_MAP = {
     "january": 1, "jan": 1, "february": 2, "feb": 2, "march": 3, "mar": 3,
@@ -33,31 +53,58 @@ MONTH_MAP = {
 }
 
 
+def configure_safe_stdio() -> None:
+    """Prevents UnicodeEncodeError on narrow console encodings such as Windows cp1252."""
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(errors="replace")
+            except Exception:
+                pass
+
+
+def resolve_cli_data_dir(data_arg: Optional[str], file_paths: Optional[List[str]] = None) -> Optional[str]:
+    """Resolves CLI --data: defaults to repo synthetic_data when omitted (unless --files given); fails closed on empty."""
+    if data_arg is None:
+        return None if file_paths else DEFAULT_DATA_DIR
+    if not data_arg.strip():
+        raise ValueError("--data must be a non-empty path")
+    return data_arg
+
+
+def _valid_iso_date(year: int, month: int, day: int) -> Optional[str]:
+    try:
+        return datetime(year, month, day).strftime("%Y-%m-%d")
+    except ValueError:
+        return None
+
+
 def parse_flexible_date(text: str) -> Optional[str]:
-    """Extracts and normalizes a date string into YYYY-MM-DD format."""
+    """Extracts and normalizes a calendar-valid date string into YYYY-MM-DD format."""
     if not text:
         return None
-    iso = re.search(r"\b(20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b", text)
-    if iso:
-        return iso.group(0)
+    for iso in re.finditer(r"\b(20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b", text):
+        valid = _valid_iso_date(int(iso.group(1)), int(iso.group(2)), int(iso.group(3)))
+        if valid:
+            return valid
 
-    slash = re.search(r"\b(0?[1-9]|1[0-2])/(0?[1-9]|[12]\d|3[01])/(20\d{2})\b", text)
-    if slash:
-        m, d, y = int(slash.group(1)), int(slash.group(2)), int(slash.group(3))
-        return f"{y:04d}-{m:02d}-{d:02d}"
+    for slash in re.finditer(r"\b(0?[1-9]|1[0-2])/(0?[1-9]|[12]\d|3[01])/(20\d{2})\b", text):
+        valid = _valid_iso_date(int(slash.group(3)), int(slash.group(1)), int(slash.group(2)))
+        if valid:
+            return valid
 
-    named = re.search(
+    for named in re.finditer(
         r"\b(January|February|March|April|May|June|July|August|September|October|November|December|"
         r"Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\.?\s+(\d{1,2}),?\s+(20\d{2})\b",
         text,
         re.IGNORECASE,
-    )
-    if named:
+    ):
         m = MONTH_MAP.get(named.group(1).lower().rstrip("."))
-        d = int(named.group(2))
-        y = int(named.group(3))
         if m:
-            return f"{y:04d}-{m:02d}-{d:02d}"
+            valid = _valid_iso_date(int(named.group(3)), m, int(named.group(2)))
+            if valid:
+                return valid
     return None
 
 
@@ -86,17 +133,20 @@ def parse_dollar_amount(raw: str) -> Optional[float]:
 def format_currency(amount: Optional[float]) -> str:
     if amount is None:
         return "N/A"
-    return f"${amount:,.2f}"
+    sign = "-" if amount < 0 else ""
+    return f"{sign}${abs(amount):,.2f}"
 
 
 def format_compact_currency(amount: Optional[float]) -> str:
     if amount is None:
         return "N/A"
-    if abs(amount) >= 1_000_000:
-        return f"${amount / 1_000_000:.2f}M"
-    if abs(amount) >= 1_000:
-        return f"${amount / 1_000:.1f}K"
-    return f"${amount:,.0f}"
+    sign = "-" if amount < 0 else ""
+    abs_amt = abs(amount)
+    if abs_amt >= 1_000_000:
+        return f"{sign}${abs_amt / 1_000_000:.2f}M"
+    if abs_amt >= 1_000:
+        return f"{sign}${abs_amt / 1_000:.1f}K"
+    return f"{sign}${abs_amt:,.0f}"
 
 
 def extract_text_from_docx(filepath: str) -> str:
@@ -143,9 +193,11 @@ def extract_text_from_pdf(filepath: str) -> str:
 
     try:
         proc = subprocess.run(
-            ["pdftotext", "-layout", filepath, "-"],
+            ["pdftotext", "-layout", "--", filepath, "-"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
         )
         if proc.returncode == 0 and proc.stdout.strip():
@@ -187,14 +239,14 @@ def extract_text_from_file(filepath: str) -> str:
     if ext == ".pdf":
         return extract_text_from_pdf(filepath)
 
-    with open(filepath, "r", encoding="utf-8", errors="replace") as f:
+    with open(filepath, "r", encoding="utf-8-sig", errors="replace") as f:
         raw = f.read()
 
     if ext in (".html", ".htm"):
         no_script = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", raw, flags=re.DOTALL | re.IGNORECASE)
         block_breaks = re.sub(r"</?(p|div|tr|li|h[1-6]|br|section|article|header)[^>]*>", "\n", no_script, flags=re.IGNORECASE)
         cell_pipes = re.sub(r"</?(td|th)[^>]*>", " | ", block_breaks, flags=re.IGNORECASE)
-        stripped = re.sub(r"<[^>]+>", "", cell_pipes)
+        stripped = html.unescape(re.sub(r"<[^>]+>", "", cell_pipes))
         return re.sub(r"\n{3,}", "\n\n", stripped).strip()
 
     if ext in (".csv", ".tsv"):
@@ -205,9 +257,13 @@ def extract_text_from_file(filepath: str) -> str:
             return raw
         md_lines = []
         for idx, row in enumerate(rows):
-            md_lines.append("| " + " | ".join(c.strip() for c in row) + " |")
+            safe_cells = [
+                c.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("|", "\\|").strip()
+                for c in row
+            ]
+            md_lines.append("| " + " | ".join(safe_cells) + " |")
             if idx == 0:
-                md_lines.append("|" + "|".join(["---"] * len(row)) + "|")
+                md_lines.append("|" + "|".join(["---"] * len(safe_cells)) + "|")
         return "\n".join(md_lines)
 
     return raw
@@ -263,6 +319,91 @@ def find_line_citation(documents: Dict[str, str], pattern: str, preferred_files:
     return search_order[0] if search_order else "corpus:L1"
 
 
+def discover_corpus_files(
+    data_dir: Optional[str] = None,
+    file_paths: Optional[List[str]] = None,
+) -> List[Tuple[str, str]]:
+    """Discovers supported procurement files with fail-closed validation and basename disambiguation."""
+    raw_candidates: List[Tuple[str, str]] = []
+    seen_abs: set = set()
+
+    def _add(display_name: str, full_path: str) -> None:
+        abs_p = os.path.abspath(full_path)
+        if abs_p in seen_abs:
+            return
+        seen_abs.add(abs_p)
+        raw_candidates.append((display_name.replace("\\", "/"), full_path))
+
+    if data_dir is not None:
+        if not str(data_dir).strip():
+            raise ValueError("data_dir must be a non-empty path.")
+        if not os.path.exists(data_dir):
+            raise FileNotFoundError(f"Data directory '{data_dir}' not found.")
+        if os.path.isfile(data_dir):
+            if not data_dir.lower().endswith(SUPPORTED_EXTENSIONS):
+                raise ValueError(f"Unsupported file extension: {data_dir!r}")
+            _add(os.path.basename(data_dir), data_dir)
+        else:
+            for root, dirnames, files in os.walk(data_dir):
+                dirnames.sort()
+                for filename in sorted(files):
+                    if filename.lower().endswith(SUPPORTED_EXTENSIONS):
+                        full = os.path.join(root, filename)
+                        rel = os.path.relpath(full, data_dir)
+                        _add(rel, full)
+
+    for fpath in file_paths or []:
+        if not fpath or not str(fpath).strip() or not os.path.exists(fpath):
+            raise FileNotFoundError(f"Explicit --files path not found: {fpath!r}")
+        if os.path.isfile(fpath):
+            if not fpath.lower().endswith(SUPPORTED_EXTENSIONS):
+                raise ValueError(f"Unsupported file extension in --files: {fpath!r}")
+            _add(os.path.basename(fpath), fpath)
+        elif os.path.isdir(fpath):
+            for root, dirnames, files in os.walk(fpath):
+                dirnames.sort()
+                for filename in sorted(files):
+                    if filename.lower().endswith(SUPPORTED_EXTENSIONS):
+                        full = os.path.join(root, filename)
+                        rel = os.path.relpath(full, fpath)
+                        _add(rel, full)
+
+    # Disambiguate colliding display names (e.g., --files sub1/rfp.md sub2/rfp.md)
+    name_counts: Dict[str, int] = {}
+    for name, _ in raw_candidates:
+        name_counts[name] = name_counts.get(name, 0) + 1
+
+    colliding_paths = [os.path.abspath(fp) for name, fp in raw_candidates if name_counts[name] > 1]
+    common_root = ""
+    if len(colliding_paths) > 1:
+        try:
+            common_root = os.path.commonpath(colliding_paths)
+        except ValueError:
+            common_root = ""
+
+    resolved: List[Tuple[str, str]] = []
+    used_names: set = set()
+    for name, full_path in raw_candidates:
+        out_name = name
+        if name_counts[name] > 1:
+            abs_p = os.path.abspath(full_path)
+            if common_root and abs_p != common_root:
+                out_name = os.path.relpath(abs_p, common_root).replace("\\", "/")
+            else:
+                parent = os.path.basename(os.path.dirname(abs_p))
+                out_name = f"{parent}/{name}" if parent else name
+            if out_name in used_names:
+                stem, ext = os.path.splitext(out_name)
+                suffix = 2
+                while f"{stem}_{suffix}{ext}" in used_names:
+                    suffix += 1
+                out_name = f"{stem}_{suffix}{ext}"
+        used_names.add(out_name)
+        resolved.append((out_name, full_path))
+
+    return resolved
+
+
 class ProcurementCorpusIndexer:
     """Dynamic parser and structured matrix extractor for federal bid protest corpora."""
 
@@ -274,63 +415,56 @@ class ProcurementCorpusIndexer:
         self.structured_overrides: Dict[str, Any] = {}
         self.metadata: Dict[str, Any] = {}
 
+    def _ingest_json_override(self, display_name: str, text: str) -> None:
+        try:
+            parsed_json = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Malformed JSON file '{display_name}': {exc}") from exc
+        if isinstance(parsed_json, dict) and ("solicitation_id" in parsed_json or "offerors" in parsed_json):
+            self.structured_overrides.update(parsed_json)
+        elif isinstance(parsed_json, list) and parsed_json and isinstance(parsed_json[0], dict) and "count_id" in parsed_json[0]:
+            self.structured_overrides["prebuilt_grounds"] = parsed_json
+
     def load_documents(self) -> Dict[str, str]:
         """Loads all supported documents from directory and/or explicit file paths."""
-        candidates: List[Tuple[str, str]] = []
-
-        if self.data_dir and os.path.exists(self.data_dir):
-            if os.path.isfile(self.data_dir):
-                candidates.append((os.path.basename(self.data_dir), self.data_dir))
-            else:
-                for root, _, files in os.walk(self.data_dir):
-                    for filename in sorted(files):
-                        if filename.lower().endswith(SUPPORTED_EXTENSIONS):
-                            rel = os.path.relpath(os.path.join(root, filename), self.data_dir)
-                            candidates.append((rel, os.path.join(root, filename)))
-        elif self.data_dir and not self.file_paths:
-            raise FileNotFoundError(f"Data directory '{self.data_dir}' not found.")
-
-        for fpath in self.file_paths:
-            if os.path.isfile(fpath) and fpath.lower().endswith(SUPPORTED_EXTENSIONS):
-                candidates.append((os.path.basename(fpath), fpath))
-            elif os.path.isdir(fpath):
-                for root, _, files in os.walk(fpath):
-                    for filename in sorted(files):
-                        if filename.lower().endswith(SUPPORTED_EXTENSIONS):
-                            candidates.append((filename, os.path.join(root, filename)))
-
+        candidates = discover_corpus_files(self.data_dir, self.file_paths)
         non_readme_count = sum(1 for name, _ in candidates if not os.path.basename(name).lower().startswith("readme"))
 
         for display_name, full_path in candidates:
             base_lower = os.path.basename(display_name).lower()
-            text = extract_text_from_file(full_path)
             if base_lower.startswith("readme") and non_readme_count > 0:
                 continue
+            text = extract_text_from_file(full_path)
 
             if display_name.lower().endswith(".json"):
-                try:
-                    parsed_json = json.loads(text)
-                    if isinstance(parsed_json, dict) and ("solicitation_id" in parsed_json or "offerors" in parsed_json):
-                        self.structured_overrides.update(parsed_json)
-                    elif isinstance(parsed_json, list) and parsed_json and isinstance(parsed_json[0], dict) and "count_id" in parsed_json[0]:
-                        self.structured_overrides["prebuilt_grounds"] = parsed_json
-                except Exception:
-                    pass
+                self._ingest_json_override(display_name, text)
 
             self.documents[display_name] = text
             self.doc_roles[display_name] = classify_document(display_name, text)
 
         return self.documents
 
-    def load_from_memory(self, docs_map: Dict[str, str]) -> Dict[str, str]:
+    def load_from_memory(
+        self,
+        docs_map: Dict[str, str],
+        role_overrides: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, str]:
         """Allows direct in-memory document dictionary loading (used by API / tests)."""
         self.documents = {}
         self.doc_roles = {}
+        self.structured_overrides = {}
+        roles_in = role_overrides or {}
         for name, text in docs_map.items():
-            if name.lower().startswith("readme") and len(docs_map) > 1:
+            if os.path.basename(name).lower().startswith("readme") and len(docs_map) > 1:
                 continue
+            if name.lower().endswith(".json"):
+                self._ingest_json_override(name, text)
             self.documents[name] = text
-            self.doc_roles[name] = classify_document(name, text)
+            manual_role = roles_in.get(name)
+            if manual_role and manual_role != "auto":
+                self.doc_roles[name] = (manual_role, ROLE_LABELS.get(manual_role, "Procurement Record"))
+            else:
+                self.doc_roles[name] = classify_document(name, text)
         return self.documents
 
     def _docs_by_role(self, *roles: str) -> List[Tuple[str, str]]:
@@ -378,7 +512,7 @@ class ProcurementCorpusIndexer:
 
     def extract_evaluation_matrix(self) -> Dict[str, Any]:
         """Dynamically parses solicitation baseline, offeror evaluations, metrics, and dates."""
-        if not self.documents and (self.data_dir or self.file_paths):
+        if not self.documents and (self.data_dir is not None or self.file_paths):
             self.load_documents()
 
         all_text = "\n\n".join(self.documents.values())
@@ -817,7 +951,7 @@ class ProcurementCorpusIndexer:
             "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15,
         }
         for pm in re.finditer(
-            r"\d+\.\s*\*?\*?([^:\n*]+?)\s*:\s*([A-Z][A-Za-z.\s,\-]+?)\*?\*?\s*\n([\s\S]{0,900}?)(?=\n\d+\.\s|\n---|\n##|\Z)",
+            r"(?m)^\s*\d+\.\s+\*?\*?([^:\n*]+?)\s*:\s*([A-Z][A-Za-z.\s,\-]+?)\*?\*?\s*\r?\n([\s\S]{0,900}?)(?=\r?\n\s*\d+\.\s|\r?\n---|\r?\n##|\Z)",
             prop_text,
         ):
             role_title = pm.group(1).strip()
@@ -867,20 +1001,16 @@ class ProcurementCorpusIndexer:
 
     def _extract_dates(
         self, rfp_text: str, tet_text: str, ssdd_text: str, debrief_text: str, all_text: str
-    ) -> Dict[str, str]:
-        rfp_issued = parse_flexible_date(self._regex_group(rfp_text, r"Date Issued\*?\*?\s*:\s*([^\n]+)", "")) or "2026-04-15"
-        tet_date = parse_flexible_date(self._regex_group(tet_text, r"Date of Consensus\*?\*?\s*:\s*([^\n]+)", "")) or "2026-07-22"
-        ssdd_date = parse_flexible_date(self._regex_group(ssdd_text, r"\*\*Date\*\*\s*:\s*([^\n]+)", "")) or "2026-08-01"
+    ) -> Dict[str, Optional[str]]:
+        rfp_issued = parse_flexible_date(self._regex_group(rfp_text, r"Date Issued\*?\*?\s*:\s*([^\n]+)", ""))
+        tet_date = parse_flexible_date(self._regex_group(tet_text, r"Date of Consensus\*?\*?\s*:\s*([^\n]+)", ""))
+        ssdd_date = parse_flexible_date(self._regex_group(ssdd_text, r"\*\*Date\*\*\s*:\s*([^\n]+)", ""))
 
         debrief_recv = (
             parse_flexible_date(self._regex_group(debrief_text, r"DATE OF DEBRIEFING DELIVERY\*?\*?\s*:\s*([^\n]+)", ""))
             or parse_flexible_date(self._regex_group(all_text, r"written debriefing[^\n]*?(?:on|received:?)\s*([^\n.]+)", ""))
-            or "2026-08-10"
         )
-        q_due = (
-            parse_flexible_date(self._regex_group(debrief_text, r"questions[^\n]*?(?:by|due:?)\s*([^\n.)]+)", ""))
-            or "2026-08-12"
-        )
+        q_due = parse_flexible_date(self._regex_group(debrief_text, r"questions[^\n]*?(?:by|due:?)\s*([^\n.)]+)", ""))
         ans_deliv = (
             parse_flexible_date(self._regex_group(debrief_text, r"(?:responses|answers)[^\n]*?(?:delivered|concluded)[^\n]*?(?:by|on|:)\s*([^\n.)]+)", ""))
             or deb_concluded_fallback(all_text)
@@ -1122,14 +1252,26 @@ def deb_concluded_fallback(text: str) -> Optional[str]:
 def main() -> None:
     import argparse
 
+    configure_safe_stdio()
     parser = argparse.ArgumentParser(description="Dynamic Procurement Corpus Indexer")
     parser.add_argument("data_pos", nargs="?", default=None, help="Optional positional path to procurement directory")
-    parser.add_argument("--data", default="synthetic_data", help="Directory or file path to procurement corpus")
+    parser.add_argument("--data", default=None, help="Directory or file path to procurement corpus (default: synthetic_data)")
     parser.add_argument("--files", nargs="*", default=[], help="Additional explicit procurement files to ingest")
     parser.add_argument("--output", default="scratch/procurement_index.json", help="Output JSON path")
     args = parser.parse_args()
 
-    target_dir = args.data_pos or args.data
+    if not args.output or not args.output.strip():
+        parser.error("--output must be a non-empty file path")
+    if args.data_pos is not None:
+        if not args.data_pos.strip():
+            parser.error("Positional data path must be non-empty")
+        target_dir: Optional[str] = args.data_pos
+    else:
+        try:
+            target_dir = resolve_cli_data_dir(args.data, args.files)
+        except ValueError as exc:
+            parser.error(str(exc))
+
     indexer = ProcurementCorpusIndexer(data_dir=target_dir, file_paths=args.files)
     indexer.load_documents()
     matrix = indexer.extract_evaluation_matrix()

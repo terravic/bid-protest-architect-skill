@@ -4,7 +4,7 @@
 **Issuing Agency**: Department of Health and Human Services (HHS) / Centers for Medicare & Medicaid Services (CMS)
 **Protester**: Apex Federal (Incumbent) | **Evaluated Price**: $94,500,000.00
 **Awardee**: Nexus Systems | **Evaluated Price**: $82,200,000.00
-**Audit Generated**: November 12, 2026
+**Audit Generated**: December 05, 2026
 **Overall Protest Viability Score**: **93/100 - HIGH VIABILITY (RECOMMENDED FOR FILING)**
 
 ---

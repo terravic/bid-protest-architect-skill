@@ -21,21 +21,29 @@ import argparse
 from datetime import datetime
 from typing import List, Optional
 from scripts.bid_protest_analyzer import BidProtestAnalyzer
-from scripts.corpus_indexer import format_currency
+from scripts.corpus_indexer import (
+    configure_safe_stdio,
+    format_currency,
+    resolve_cli_data_dir,
+)
 
 
 def generate_formal_filing(
-    data_dir: str,
+    data_dir: Optional[str],
     output_path: str,
     counsel_name: str = "Designated Protest Counsel",
     firm_name: str = "Procurement Legal Practice",
     file_paths: Optional[List[str]] = None,
     grounds_json: Optional[str] = None,
+    index_json: Optional[str] = None,
 ) -> str:
+    if not output_path or not str(output_path).strip():
+        raise ValueError("--output must be a non-empty file path")
     analyzer = BidProtestAnalyzer(
         data_dir=data_dir,
         file_paths=file_paths,
         grounds_override_path=grounds_json,
+        index_override_path=index_json,
     )
     analyzer.load_corpus()
     grounds = analyzer.run_investigation()
@@ -48,8 +56,8 @@ def generate_formal_filing(
     prog_title = idx.get("program_title", "Federal Procurement")
     prot_short = prot.get("short_name", prot["name"])
     awd_short = awd.get("short_name", awd["name"])
-    rfp_date = idx.get("timeline", {}).get("rfp_issued", "2026-04-15")
-    q_due = idx.get("debriefing", {}).get("questions_due", deadlines["debriefing_received"])
+    rfp_date = idx.get("timeline", {}).get("rfp_issued") or "Not Provided"
+    q_due = idx.get("debriefing", {}).get("questions_due") or deadlines["debriefing_received"]
 
     filing_lines = [
         "# BEFORE THE COMPTROLLER GENERAL OF THE UNITED STATES",
@@ -127,16 +135,33 @@ def generate_formal_filing(
 
 
 def main() -> None:
+    configure_safe_stdio()
     parser = argparse.ArgumentParser(description="Formal GAO Pleading Generator")
-    parser.add_argument("--data", default="synthetic_data", help="Procurement dataset directory or file")
+    parser.add_argument("--data", default=None, help="Procurement dataset directory or file (default: synthetic_data)")
     parser.add_argument("--files", nargs="*", default=[], help="Additional explicit procurement files")
     parser.add_argument("--grounds-json", default=None, help="Optional JSON file with validated protest grounds")
+    parser.add_argument("--index-json", default=None, help="Optional JSON file overriding procurement metadata")
     parser.add_argument("--output", default="output/gao_formal_protest_filing.md", help="Output path for filing")
     parser.add_argument("--counsel", default="Designated Protest Counsel", help="Name or title of filing counsel")
     parser.add_argument("--firm", default="Procurement Legal Practice", help="Practice or organization name")
 
     args = parser.parse_args()
-    generate_formal_filing(args.data, args.output, args.counsel, args.firm, args.files, args.grounds_json)
+    if not args.output or not args.output.strip():
+        parser.error("--output must be a non-empty file path")
+    try:
+        target_dir = resolve_cli_data_dir(args.data, args.files)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    generate_formal_filing(
+        target_dir,
+        args.output,
+        args.counsel,
+        args.firm,
+        args.files,
+        args.grounds_json,
+        args.index_json,
+    )
 
 
 if __name__ == "__main__":

@@ -1,3 +1,4 @@
+<!-- Reference structural template aligned with scripts/generate_protest_filing.py -->
 # BEFORE THE COMPTROLLER GENERAL OF THE UNITED STATES
 # GOVERNMENT ACCOUNTABILITY OFFICE
 # WASHINGTON, D.C. 20548
