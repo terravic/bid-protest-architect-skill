@@ -23,9 +23,18 @@ if ROOT_DIR not in sys.path:
 
 from scripts.corpus_indexer import (
     configure_safe_stdio,
-    discover_corpus_files,
-    extract_text_from_file,
+    load_corpus_documents,
     resolve_cli_data_dir,
+)
+
+_MD_STRIP_TABLE = str.maketrans("*_#`", "    ")
+_QUOTED_PHRASE_RE = re.compile(r'"([^"]*)"')
+_QUOTED_SPAN_RE = re.compile(r'"[^"]*"')
+_STOP_OPERATORS = frozenset({"and", "or", "not"})
+_STRATEGY_SPECS = (
+    ("naive", "naive_query", "naive_score", "hit_naive"),
+    ("ui_direct", "ui_query", "ui_score", "hit_ui"),
+    ("optimized", "optimized_query", "opt_score", "hit_opt"),
 )
 
 BENCHMARK_QUERIES = [
@@ -79,29 +88,31 @@ BENCHMARK_QUERIES = [
 
 def clean_text(text: str) -> str:
     """Removes markdown syntax and standardizes whitespace for robust matching."""
-    cleaned = re.sub(r"[*_#`]", " ", text)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return cleaned.lower()
+    return " ".join(text.translate(_MD_STRIP_TABLE).split()).lower()
 
 
 class LocalCorpusEngine:
     """Local BM25 & Keyword Engine to diagnose retrieval precision across query modes."""
 
-    def __init__(self, data_dir: Optional[str] = None, file_paths: Optional[List[str]] = None):
+    def __init__(
+        self,
+        data_dir: Optional[str] = None,
+        file_paths: Optional[List[str]] = None,
+        documents: Optional[Dict[str, str]] = None,
+    ):
         self.data_dir = data_dir
         self.file_paths = file_paths or []
         self.documents: Dict[str, str] = {}
         self.clean_docs: Dict[str, str] = {}
-        self.load_corpus()
+        if documents is not None:
+            for name, raw in documents.items():
+                self.documents[name] = raw
+                self.clean_docs[name] = clean_text(raw)
+        else:
+            self.load_corpus()
 
     def load_corpus(self) -> None:
-        candidates = discover_corpus_files(self.data_dir, self.file_paths)
-        non_readme_count = sum(1 for name, _ in candidates if not os.path.basename(name).lower().startswith("readme"))
-
-        for name, full in candidates:
-            if os.path.basename(name).lower().startswith("readme") and non_readme_count > 0:
-                continue
-            raw = extract_text_from_file(full)
+        for name, raw in load_corpus_documents(self.data_dir, self.file_paths).items():
             self.documents[name] = raw
             self.clean_docs[name] = clean_text(raw)
 
@@ -110,19 +121,20 @@ class LocalCorpusEngine:
         query_lower = query.lower()
         results = []
 
-        exact_phrases = [p.strip().lower() for p in re.findall(r'"([^"]*)"', query_lower) if p.strip()]
-        unquoted = re.sub(r'"[^"]*"', " ", query_lower)
-        tokens = [
-            t.strip("(),'")
-            for t in unquoted.split()
-            if len(t.strip("(),'")) > 2 and t.upper() not in ("AND", "OR", "NOT")
-        ]
+        exact_phrases = [p.strip() for p in _QUOTED_PHRASE_RE.findall(query_lower) if p.strip()]
+        unquoted = _QUOTED_SPAN_RE.sub(" ", query_lower)
+        tokens: List[str] = []
+        for raw_tok in unquoted.split():
+            cleaned = raw_tok.strip("(),'")
+            if len(cleaned) > 2 and cleaned not in _STOP_OPERATORS:
+                tokens.append(cleaned)
 
         for doc_name, doc_clean in self.clean_docs.items():
             score = 0.0
             for phrase in exact_phrases:
-                if phrase in doc_clean:
-                    score += 20.0 + (5.0 * doc_clean.count(phrase))
+                count = doc_clean.count(phrase)
+                if count > 0:
+                    score += 20.0 + (5.0 * count)
             for token in tokens:
                 count = doc_clean.count(token)
                 if count > 0:
@@ -159,8 +171,10 @@ def build_dynamic_queries(engine: LocalCorpusEngine) -> List[Dict[str, Any]]:
         words = [w for w in target_phrase.split() if len(w) > 3]
         key_a = words[0] if words else "evaluation"
         key_b = words[-1] if len(words) > 1 else "proposal"
+        stem = os.path.splitext(os.path.basename(doc_name))[0].upper()
+        slug = re.sub(r"[^A-Z0-9]", "_", stem)[:18]
         queries.append({
-            "id": f"Q{idx}_{re.sub(r'[^A-Z0-9]', '_', os.path.splitext(os.path.basename(doc_name))[0].upper())[:18]}",
+            "id": f"Q{idx}_{slug}",
             "category": f"Corpus Evidence ({doc_name})",
             "target_docs": [doc_name],
             "target_phrase": target_phrase,
@@ -189,41 +203,25 @@ def evaluate_diagnostics(engine: LocalCorpusEngine, top_k: int = 2) -> Dict[str,
     for q in active_queries:
         target_docs = q["target_docs"]
         target_phrase = clean_text(q["target_phrase"])
-
-        res_naive = engine.search(q["naive_query"], top_k=top_k)
-        hit_naive = any(r[0] in target_docs and target_phrase in engine.clean_docs.get(r[0], "") for r in res_naive)
-
-        res_ui = engine.search(q["ui_query"], top_k=top_k)
-        hit_ui = any(r[0] in target_docs and target_phrase in engine.clean_docs.get(r[0], "") for r in res_ui)
-
-        res_opt = engine.search(q["optimized_query"], top_k=top_k)
-        hit_opt = any(r[0] in target_docs and target_phrase in engine.clean_docs.get(r[0], "") for r in res_opt)
-
-        if hit_naive:
-            results["naive"]["hits"] += 1
-        if hit_ui:
-            results["ui_direct"]["hits"] += 1
-        if hit_opt:
-            results["optimized"]["hits"] += 1
-
-        results["details"].append({
+        detail: Dict[str, Any] = {
             "query_id": q["id"],
             "category": q["category"],
             "target_docs": target_docs,
             "naive_query": q["naive_query"],
             "ui_query": q["ui_query"],
             "optimized_query": q["optimized_query"],
-            "naive_score": res_naive[0][1] if res_naive else 0.0,
-            "ui_score": res_ui[0][1] if res_ui else 0.0,
-            "opt_score": res_opt[0][1] if res_opt else 0.0,
-            "hit_naive": hit_naive,
-            "hit_ui": hit_ui,
-            "hit_opt": hit_opt,
-        })
+        }
+        for mode_key, query_key, score_key, hit_key in _STRATEGY_SPECS:
+            matches = engine.search(q[query_key], top_k=top_k)
+            is_hit = any(r[0] in target_docs and target_phrase in engine.clean_docs.get(r[0], "") for r in matches)
+            if is_hit:
+                results[mode_key]["hits"] += 1
+            detail[score_key] = matches[0][1] if matches else 0.0
+            detail[hit_key] = is_hit
+        results["details"].append(detail)
 
-    results["naive"]["accuracy"] = round((results["naive"]["hits"] / total) * 100, 1)
-    results["ui_direct"]["accuracy"] = round((results["ui_direct"]["hits"] / total) * 100, 1)
-    results["optimized"]["accuracy"] = round((results["optimized"]["hits"] / total) * 100, 1)
+    for mode_key, _, _, _ in _STRATEGY_SPECS:
+        results[mode_key]["accuracy"] = round((results[mode_key]["hits"] / total) * 100, 1)
 
     return results
 

@@ -8,17 +8,19 @@ adhering to DESIGN.md, with native host OS theme detection and optional
 HTTP + Server-Sent Events (SSE) live streaming.
 """
 
-import os
-import sys
-import json
-import time
-import platform
 import argparse
+import json
+import os
+import platform
+import stat
+import subprocess
+import sys
 import tempfile
 import threading
-import subprocess
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT_DIR = os.path.abspath(os.path.join(SCRIPT_DIR, ".."))
@@ -29,19 +31,70 @@ from scripts.bid_protest_analyzer import BidProtestAnalyzer
 from scripts.corpus_indexer import (
     DEFAULT_DATA_DIR,
     configure_safe_stdio,
+    derive_short_name,
     parse_dollar_amount,
     parse_flexible_date,
     resolve_cli_data_dir,
 )
 from scripts.search_diagnostics import (
     LocalCorpusEngine,
-    clean_text,
     evaluate_diagnostics,
-    run_diagnostics,
 )
 
 TEMPLATE_PATH = os.path.join(ROOT_DIR, "resources", "templates", "dashboard_template.html")
 MAX_ANALYZE_BODY_BYTES = 25 * 1024 * 1024
+_SERVER_THEME_TTL_SECS = 30.0
+
+
+def _detect_macos_theme() -> str:
+    proc = subprocess.run(
+        ["defaults", "read", "-g", "AppleInterfaceStyle"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=2,
+    )
+    return "dark" if "dark" in proc.stdout.lower() else "light"
+
+
+def _detect_windows_theme() -> str:
+    import winreg  # type: ignore
+
+    personalize_subkey = "\\".join(["Software", "Windows", "CurrentVersion", "Themes", "Personalize"])
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, personalize_subkey) as key:
+        use_light_theme, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+    return "light" if int(use_light_theme) == 1 else "dark"
+
+
+def _detect_linux_theme() -> str:
+    if "dark" in os.environ.get("GTK_THEME", "").lower():
+        return "dark"
+
+    for cmd in (
+        ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
+        ["gsettings", "get", "org.gnome.desktop.interface", "gtk-theme"],
+    ):
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=2,
+            )
+            if proc.returncode == 0 and "dark" in proc.stdout.lower():
+                return "dark"
+        except Exception:
+            pass
+
+    kde_cfg = os.path.expanduser("~/.config/kdeglobals")
+    if os.path.isfile(kde_cfg):
+        with open(kde_cfg, "r", encoding="utf-8", errors="ignore") as f:
+            if "dark" in f.read().lower():
+                return "dark"
+    return "light"
 
 
 def detect_host_system_theme() -> str:
@@ -49,57 +102,12 @@ def detect_host_system_theme() -> str:
     sys_name = platform.system().lower()
     try:
         if sys_name == "darwin":
-            res = subprocess.run(
-                ["defaults", "read", "-g", "AppleInterfaceStyle"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=2,
-            )
-            return "dark" if "dark" in res.stdout.lower() else "light"
-
+            return _detect_macos_theme()
         if sys_name == "windows":
-            import winreg  # type: ignore
-
-            personalize_subkey = "\\".join(["Software", "Windows", "CurrentVersion", "Themes", "Personalize"])
-            try:
-                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, personalize_subkey) as key:
-                    val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
-                return "light" if int(val) == 1 else "dark"
-            except Exception:
-                return "light"
-
-        gtk_env = os.environ.get("GTK_THEME", "").lower()
-        if "dark" in gtk_env:
-            return "dark"
-
-        for cmd in (
-            ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
-            ["gsettings", "get", "org.gnome.desktop.interface", "gtk-theme"],
-        ):
-            try:
-                res = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=2,
-                )
-                if res.returncode == 0 and "dark" in res.stdout.lower():
-                    return "dark"
-            except Exception:
-                pass
-
-        kde_cfg = os.path.expanduser("~/.config/kdeglobals")
-        if os.path.isfile(kde_cfg):
-            with open(kde_cfg, "r", encoding="utf-8", errors="ignore") as f:
-                if "dark" in f.read().lower():
-                    return "dark"
+            return _detect_windows_theme()
+        return _detect_linux_theme()
     except Exception:
-        pass
-    return "light"
+        return "light"
 
 
 def _parse_override_price(raw: Any, field_name: str) -> Optional[float]:
@@ -128,23 +136,14 @@ def _apply_ui_overrides(procurement_index: Dict[str, Any], overrides: Dict[str, 
     prot = offerors.setdefault("protester", {"name": "Protester Offeror", "short_name": "Protester"})
     awd = offerors.setdefault("awardee", {"name": "Awardee Offeror", "short_name": "Awardee"})
 
-    prot_name = str(overrides.get("protester_name") or "").strip()
-    if prot_name:
-        prot["name"] = prot_name
-        prot["short_name"] = prot_name.split()[0].rstrip(",")
-
-    awd_name = str(overrides.get("awardee_name") or "").strip()
-    if awd_name:
-        awd["name"] = awd_name
-        awd["short_name"] = awd_name.split()[0].rstrip(",")
-
-    prot_price = _parse_override_price(overrides.get("protester_price"), "protester_price")
-    if prot_price is not None:
-        prot["evaluated_price"] = prot_price
-
-    awd_price = _parse_override_price(overrides.get("awardee_price"), "awardee_price")
-    if awd_price is not None:
-        awd["evaluated_price"] = awd_price
+    for role_key, party in (("protester", prot), ("awardee", awd)):
+        name_val = str(overrides.get(f"{role_key}_name") or "").strip()
+        if name_val:
+            party["name"] = name_val
+            party["short_name"] = derive_short_name(name_val)
+        price_val = _parse_override_price(overrides.get(f"{role_key}_price"), f"{role_key}_price")
+        if price_val is not None:
+            party["evaluated_price"] = price_val
 
     raw_deb_end = overrides.get("debriefing_concluded")
     if raw_deb_end is not None and str(raw_deb_end).strip():
@@ -168,6 +167,7 @@ def compute_dashboard_payload(
     in_memory_docs: Optional[Dict[str, str]] = None,
     overrides: Optional[Dict[str, Any]] = None,
     role_overrides: Optional[Dict[str, str]] = None,
+    system_theme: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Runs the complete indexing, 8-ground audit, deadline, and retrieval pipeline."""
     analyzer = BidProtestAnalyzer(
@@ -177,9 +177,7 @@ def compute_dashboard_payload(
         index_override_path=index_json,
     )
     if in_memory_docs is not None:
-        analyzer.indexer.load_from_memory(in_memory_docs, role_overrides=role_overrides)
-        analyzer.corpus_files = analyzer.indexer.documents
-        analyzer.procurement_index = analyzer.indexer.extract_evaluation_matrix()
+        analyzer.load_from_memory(in_memory_docs, role_overrides=role_overrides)
     else:
         analyzer.load_corpus()
 
@@ -188,18 +186,11 @@ def compute_dashboard_payload(
 
     grounds = analyzer.run_investigation()
     deadlines = analyzer.get_deadlines()
-
-    if in_memory_docs is not None:
-        engine = LocalCorpusEngine(data_dir=None)
-        engine.documents = dict(analyzer.corpus_files)
-        engine.clean_docs = {k: clean_text(v) for k, v in engine.documents.items()}
-        diagnostics = evaluate_diagnostics(engine)
-    else:
-        diagnostics = run_diagnostics(data_dir, file_paths=file_paths)
+    diagnostics = evaluate_diagnostics(LocalCorpusEngine(documents=analyzer.corpus_files))
 
     return {
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "system_theme": detect_host_system_theme(),
+        "system_theme": system_theme if system_theme is not None else detect_host_system_theme(),
         "procurement_index": analyzer.procurement_index,
         "grounds": [g.to_dict() for g in grounds],
         "taxonomy_audit": analyzer.taxonomy_audit,
@@ -213,20 +204,24 @@ def render_dashboard_html(
     file_paths: Optional[List[str]] = None,
     grounds_json: Optional[str] = None,
     index_json: Optional[str] = None,
+    system_theme: Optional[str] = None,
 ) -> str:
     """Renders standalone dashboard HTML string with embedded empirical audit payload."""
-    if not os.path.isfile(TEMPLATE_PATH):
-        raise FileNotFoundError("Dashboard template missing at resources/templates/dashboard_template.html")
+    try:
+        with open(TEMPLATE_PATH, "r", encoding="utf-8") as f:
+            template_html = f.read()
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            "Dashboard template missing at resources/templates/dashboard_template.html"
+        ) from exc
 
     payload = compute_dashboard_payload(
         data_dir=data_dir,
         file_paths=file_paths,
         grounds_json=grounds_json,
         index_json=index_json,
+        system_theme=system_theme,
     )
-
-    with open(TEMPLATE_PATH, "r", encoding="utf-8") as f:
-        template_html = f.read()
 
     serialized = json.dumps(payload, ensure_ascii=True).replace("</", "<\\/")
     return template_html.replace("__DASHBOARD_DATA_JSON__", serialized)
@@ -235,7 +230,7 @@ def render_dashboard_html(
 def atomic_write_text(output_path: str, content: str) -> None:
     """Atomically writes text to output_path via a same-directory temp file and os.replace."""
     abs_out = os.path.abspath(output_path)
-    out_dir = os.path.dirname(abs_out) or "."
+    out_dir = os.path.dirname(abs_out)
     os.makedirs(out_dir, exist_ok=True)
     tmp_path = None
     try:
@@ -252,12 +247,108 @@ def atomic_write_text(output_path: str, content: str) -> None:
             tf.flush()
         os.replace(tmp_path, abs_out)
     except Exception:
-        if tmp_path and os.path.exists(tmp_path):
+        if tmp_path:
             try:
                 os.unlink(tmp_path)
             except OSError:
                 pass
         raise
+
+
+def _validate_port(port: int, min_port: int = 1) -> int:
+    if isinstance(port, bool) or not isinstance(port, int) or not (min_port <= port <= 65535):
+        raise ValueError(f"--port must be between {min_port} and 65535, got {port!r}")
+    return port
+
+
+def _snapshot_corpus_state(
+    data_dir: Optional[str],
+    file_paths: Optional[List[str]],
+    extra_paths: Tuple[Optional[str], ...],
+) -> Tuple[float, int, int]:
+    """Returns (max_mtime, file_count, total_size) across corpus, override, and template inputs."""
+    latest = 0.0
+    file_count = 0
+    total_size = 0
+
+    def _record_stat(st: os.stat_result) -> None:
+        nonlocal latest, file_count, total_size
+        latest = max(latest, st.st_mtime)
+        file_count += 1
+        total_size += st.st_size
+
+    def _record_file(path: str) -> None:
+        try:
+            st = os.stat(path)
+        except OSError:
+            return
+        if stat.S_ISREG(st.st_mode):
+            _record_stat(st)
+
+    def _record_path(path: Optional[str]) -> None:
+        if not path:
+            return
+        try:
+            st = os.stat(path)
+        except OSError:
+            return
+        if stat.S_ISREG(st.st_mode):
+            _record_stat(st)
+        elif stat.S_ISDIR(st.st_mode):
+            for root, _, files in os.walk(path):
+                for fn in files:
+                    _record_file(os.path.join(root, fn))
+
+    _record_path(data_dir)
+    for fp in file_paths or []:
+        _record_path(fp)
+    for extra in extra_paths:
+        if extra:
+            _record_file(extra)
+    return (latest, file_count, total_size)
+
+
+class _HttpRequestError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def _parse_analyze_payload(raw_body: str) -> Tuple[Dict[str, str], Dict[str, str], Optional[Dict[str, Any]]]:
+    try:
+        req = json.loads(raw_body)
+    except json.JSONDecodeError as exc:
+        raise _HttpRequestError(400, f"Malformed JSON body: {exc.msg}") from exc
+
+    if not isinstance(req, dict):
+        raise _HttpRequestError(400, "Request body must be a JSON object")
+
+    docs_list = req.get("documents")
+    if not isinstance(docs_list, list):
+        raise _HttpRequestError(400, "'documents' must be a JSON array")
+
+    docs_map: Dict[str, str] = {}
+    role_overrides: Dict[str, str] = {}
+    for idx, entry in enumerate(docs_list):
+        if not isinstance(entry, dict):
+            raise _HttpRequestError(400, f"documents[{idx}] must be a JSON object")
+        fname = entry.get("filename")
+        content = entry.get("content")
+        if not isinstance(fname, str) or not fname.strip() or not isinstance(content, str):
+            raise _HttpRequestError(
+                400, f"documents[{idx}] requires non-empty string 'filename' and string 'content'"
+            )
+        docs_map[fname] = content
+        role = entry.get("role")
+        if isinstance(role, str) and role.strip():
+            role_overrides[fname] = role.strip()
+
+    overrides = req.get("overrides")
+    if overrides is not None and not isinstance(overrides, dict):
+        raise _HttpRequestError(400, "'overrides' must be a JSON object when provided")
+
+    return docs_map, role_overrides, overrides
 
 
 def build_dashboard_html(
@@ -289,34 +380,34 @@ def create_dashboard_server(
     port: int = 8765,
 ) -> Tuple[ThreadingHTTPServer, threading.Event]:
     """Creates a ThreadingHTTPServer with atomic GET /, SSE /events, and fail-closed POST /api/analyze."""
-    if not isinstance(port, int) or not (0 <= port <= 65535):
-        raise ValueError(f"--port must be between 0 and 65535, got {port!r}")
+    # Allow port 0 for OS-assigned ephemeral ports (used by tests); CLI --serve requires >= 1.
+    _validate_port(port, min_port=0)
 
     stop_event = threading.Event()
     render_lock = threading.Lock()
+    theme_cache: Dict[str, Any] = {"value": None, "ts": 0.0}
+    html_cache: Dict[str, Any] = {"key": None, "body": None}
 
-    def _safe_mtime(path: str) -> float:
-        try:
-            return os.path.getmtime(path)
-        except OSError:
-            return 0.0
+    def _get_cached_theme() -> str:
+        now = time.monotonic()
+        if theme_cache["value"] is None or (now - theme_cache["ts"]) > _SERVER_THEME_TTL_SECS:
+            theme_cache["value"] = detect_host_system_theme()
+            theme_cache["ts"] = now
+        return theme_cache["value"]
 
-    def snapshot_mtime() -> float:
-        latest = 0.0
-        if data_dir and os.path.exists(data_dir):
-            if os.path.isfile(data_dir):
-                latest = max(latest, _safe_mtime(data_dir))
-            else:
-                for root, _, files in os.walk(data_dir):
-                    for fn in files:
-                        latest = max(latest, _safe_mtime(os.path.join(root, fn)))
-        for fp in file_paths or []:
-            if fp and os.path.exists(fp):
-                latest = max(latest, _safe_mtime(fp))
-        for extra in (grounds_json, index_json):
-            if extra and os.path.exists(extra):
-                latest = max(latest, _safe_mtime(extra))
-        return latest
+    def _get_rendered_html_bytes() -> bytes:
+        with render_lock:
+            snap = _snapshot_corpus_state(data_dir, file_paths, (grounds_json, index_json, TEMPLATE_PATH))
+            if html_cache["body"] is not None and html_cache["key"] == snap and os.path.isfile(dashboard_path):
+                return html_cache["body"]
+            html_text = render_dashboard_html(
+                data_dir, file_paths, grounds_json, index_json, system_theme=_get_cached_theme()
+            )
+            atomic_write_text(dashboard_path, html_text)
+            body = html_text.encode("utf-8")
+            html_cache["key"] = snap
+            html_cache["body"] = body
+            return body
 
     class DashboardRequestHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
@@ -330,53 +421,57 @@ def create_dashboard_server(
             self.end_headers()
             self.wfile.write(out)
 
+        def _handle_dashboard_page(self) -> None:
+            try:
+                body = _get_rendered_html_bytes()
+            except Exception as exc:
+                self._send_json(500, {"error": f"Failed to render dashboard: {exc}"})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _handle_sse_stream(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            last_seen = _snapshot_corpus_state(data_dir, file_paths, (grounds_json, index_json))
+            try:
+                while not stop_event.is_set():
+                    if stop_event.wait(1.5):
+                        break
+                    cur = _snapshot_corpus_state(data_dir, file_paths, (grounds_json, index_json))
+                    if cur != last_seen:
+                        last_seen = cur
+                        payload = compute_dashboard_payload(
+                            data_dir, file_paths, grounds_json, index_json, system_theme=_get_cached_theme()
+                        )
+                        msg = f"event: audit_update\ndata: {json.dumps(payload, ensure_ascii=True)}\n\n"
+                        self.wfile.write(msg.encode("utf-8"))
+                        self.wfile.flush()
+                    else:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
+
         def do_GET(self) -> None:
-            if self.path == "/" or self.path.startswith("/dashboard.html") or self.path.startswith("/?"):
-                try:
-                    with render_lock:
-                        html_text = render_dashboard_html(data_dir, file_paths, grounds_json, index_json)
-                        atomic_write_text(dashboard_path, html_text)
-                    body = html_text.encode("utf-8")
-                except Exception as exc:
-                    self._send_json(500, {"error": f"Failed to render dashboard: {exc}"})
-                    return
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+            route = urlsplit(self.path).path
+            if route in ("/", "/dashboard.html"):
+                self._handle_dashboard_page()
                 return
-
-            if self.path.startswith("/events"):
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.send_header("Cache-Control", "no-cache")
-                self.send_header("Connection", "keep-alive")
-                self.end_headers()
-                last_seen = snapshot_mtime()
-                try:
-                    while not stop_event.is_set():
-                        if stop_event.wait(1.5):
-                            break
-                        cur = snapshot_mtime()
-                        if cur > last_seen:
-                            last_seen = cur
-                            payload = compute_dashboard_payload(data_dir, file_paths, grounds_json, index_json)
-                            msg = f"event: audit_update\ndata: {json.dumps(payload, ensure_ascii=True)}\n\n"
-                            self.wfile.write(msg.encode("utf-8"))
-                            self.wfile.flush()
-                        else:
-                            self.wfile.write(b": keepalive\n\n")
-                            self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError, OSError):
-                    return
+            if route == "/events":
+                self._handle_sse_stream()
                 return
-
             self.send_response(404)
             self.end_headers()
 
         def do_POST(self) -> None:
-            if self.path != "/api/analyze":
+            if urlsplit(self.path).path != "/api/analyze":
                 self.send_response(404)
                 self.end_headers()
                 return
@@ -396,47 +491,16 @@ def create_dashboard_server(
 
             raw = self.rfile.read(length).decode("utf-8", errors="replace")
             try:
-                req = json.loads(raw)
-            except json.JSONDecodeError as exc:
-                self._send_json(400, {"error": f"Malformed JSON body: {exc.msg}"})
-                return
-
-            if not isinstance(req, dict):
-                self._send_json(400, {"error": "Request body must be a JSON object"})
-                return
-
-            docs_list = req.get("documents")
-            if not isinstance(docs_list, list):
-                self._send_json(400, {"error": "'documents' must be a JSON array"})
-                return
-
-            docs_map: Dict[str, str] = {}
-            role_overrides: Dict[str, str] = {}
-            for idx, entry in enumerate(docs_list):
-                if not isinstance(entry, dict):
-                    self._send_json(400, {"error": f"documents[{idx}] must be a JSON object"})
-                    return
-                fname = entry.get("filename")
-                content = entry.get("content")
-                if not isinstance(fname, str) or not fname.strip() or not isinstance(content, str):
-                    self._send_json(400, {"error": f"documents[{idx}] requires non-empty string 'filename' and string 'content'"})
-                    return
-                docs_map[fname] = content
-                role = entry.get("role")
-                if isinstance(role, str) and role.strip():
-                    role_overrides[fname] = role.strip()
-
-            overrides = req.get("overrides")
-            if overrides is not None and not isinstance(overrides, dict):
-                self._send_json(400, {"error": "'overrides' must be a JSON object when provided"})
-                return
-
-            try:
+                docs_map, role_overrides, overrides = _parse_analyze_payload(raw)
                 payload = compute_dashboard_payload(
                     in_memory_docs=docs_map,
                     overrides=overrides,
                     role_overrides=role_overrides or None,
+                    system_theme=_get_cached_theme(),
                 )
+            except _HttpRequestError as exc:
+                self._send_json(exc.status, {"error": exc.message})
+                return
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
@@ -457,8 +521,7 @@ def serve_dashboard(
     port: int = 8765,
 ) -> None:
     """Serves dashboard.html over HTTP with live SSE (/events) and /api/analyze."""
-    if not (1 <= port <= 65535):
-        raise ValueError(f"--port must be between 1 and 65535, got {port}")
+    _validate_port(port, min_port=1)
     server, stop_event = create_dashboard_server(
         dashboard_path, data_dir, file_paths, grounds_json, index_json, port
     )
@@ -486,9 +549,8 @@ def main() -> None:
     args = parser.parse_args()
     if not args.output or not args.output.strip():
         parser.error("--output must be a non-empty file path")
-    if not (1 <= args.port <= 65535):
-        parser.error(f"--port must be between 1 and 65535, got {args.port}")
     try:
+        _validate_port(args.port, min_port=1)
         target_dir = resolve_cli_data_dir(args.data, args.files)
     except ValueError as exc:
         parser.error(str(exc))

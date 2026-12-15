@@ -1195,9 +1195,30 @@
       ===================================================================== */
       const BaselinePayload = JSON.parse(document.getElementById('embedded-audit-data').textContent);
 
+      function clonePayload(obj) {
+        return typeof structuredClone === 'function' ? structuredClone(obj) : JSON.parse(JSON.stringify(obj));
+      }
+
+      function safeStorageGet(key, fallback) {
+        try {
+          const val = localStorage.getItem(key);
+          return val !== null ? val : fallback;
+        } catch (_) {
+          return fallback;
+        }
+      }
+
+      function safeStorageJson(key, fallback) {
+        try {
+          return JSON.parse(safeStorageGet(key, '') || 'null') || fallback;
+        } catch (_) {
+          return fallback;
+        }
+      }
+
       const AppState = {
-        data: structuredClone ? structuredClone(BaselinePayload) : JSON.parse(JSON.stringify(BaselinePayload)),
-        themeMode: localStorage.getItem('bid_protest_theme_mode') || 'system',
+        data: clonePayload(BaselinePayload),
+        themeMode: safeStorageGet('bid_protest_theme_mode', 'system') || 'system',
         resolvedTheme: 'light',
         factorFilter: 'ALL',
         selectedCountId: (BaselinePayload.grounds && BaselinePayload.grounds[0]) ? BaselinePayload.grounds[0].count_id : null,
@@ -1208,7 +1229,7 @@
         sortKey: 'count_id',
         sortAsc: true,
         stagedDocs: [],
-        checklistState: JSON.parse(localStorage.getItem('bid_protest_checklist_v1') || '{}'),
+        checklistState: safeStorageJson('bid_protest_checklist_v1', {}),
         camera: {
           yaw: -0.48,
           pitch: 0.30,
@@ -1232,7 +1253,7 @@
         return (AppState.data && AppState.data.system_theme === 'dark') ? 'dark' : 'light';
       }
 
-      function applyTheme(mode, persist) {
+      function applyTheme(mode, persist, skipRender) {
         AppState.themeMode = mode;
         AppState.resolvedTheme = computeResolvedTheme(mode);
         document.documentElement.setAttribute('data-theme', AppState.resolvedTheme);
@@ -1246,8 +1267,10 @@
           btn.classList.toggle('active', isActive);
           btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
         });
-        renderTradeoffSVG();
-        NodeMapEngine.render();
+        if (!skipRender) {
+          renderTradeoffSVG();
+          NodeMapEngine.render();
+        }
       }
 
       if (mediaQueryDark) {
@@ -1272,11 +1295,6 @@
           .replace(/</g, '&lt;')
           .replace(/>/g, '&gt;')
           .replace(/"/g, '&quot;');
-      }
-
-      function fmtCurrency(val) {
-        if (val == null || isNaN(val) || val === 0) return 'N/A';
-        return '$' + Number(val).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
       }
 
       function fmtCompactCurrency(val) {
@@ -1428,6 +1446,23 @@
           'Solicitation ' + (idx.solicitation_id || 'N/A') + ' | ' + docs.length + ' Corpus Records | ' + grounds.length + ' Validated Counts';
       }
 
+      function selectCount(countId) {
+        AppState.selectedCountId = countId;
+        AppState.inspectorTab = 'evidence';
+        syncInspectorTabButtons();
+        renderGroundsTable(AppState.data.grounds || []);
+        renderInspector();
+        NodeMapEngine.render();
+      }
+
+      function openCorpusDocument(filename) {
+        if (!filename) return;
+        AppState.selectedDocName = filename;
+        AppState.inspectorTab = 'corpus';
+        syncInspectorTabButtons();
+        renderInspector();
+      }
+
       function renderComplianceTable(rows, pShort, aShort) {
         document.getElementById('th-prot-col').textContent = pShort + ' (Prot.)';
         document.getElementById('th-awd-col').textContent = aShort + ' (Awd.)';
@@ -1472,18 +1507,9 @@
             const cite = tr.getAttribute('data-cite') || '';
             const matchingGround = (AppState.data.grounds || []).find(function (g) { return g.category_code === cat; });
             if (matchingGround) {
-              AppState.selectedCountId = matchingGround.count_id;
-              AppState.inspectorTab = 'evidence';
-              syncInspectorTabButtons();
-              renderGroundsTable(AppState.data.grounds || []);
-              renderInspector();
-              NodeMapEngine.render();
+              selectCount(matchingGround.count_id);
             } else if (cite) {
-              const docFile = cite.split(':')[0];
-              AppState.selectedDocName = docFile;
-              AppState.inspectorTab = 'corpus';
-              syncInspectorTabButtons();
-              renderInspector();
+              openCorpusDocument(cite.split(':')[0]);
             }
           });
         });
@@ -1508,14 +1534,7 @@
           tr.addEventListener('click', function () {
             const code = tr.getAttribute('data-tax-code');
             const match = (AppState.data.grounds || []).find(function (g) { return g.category_code === code; });
-            if (match) {
-              AppState.selectedCountId = match.count_id;
-              AppState.inspectorTab = 'evidence';
-              syncInspectorTabButtons();
-              renderGroundsTable(AppState.data.grounds || []);
-              renderInspector();
-              NodeMapEngine.render();
-            }
+            if (match) selectCount(match.count_id);
           });
         });
       }
@@ -1544,13 +1563,7 @@
 
         tbody.querySelectorAll('tr.interactive-row').forEach(function (tr) {
           tr.addEventListener('click', function () {
-            const docName = tr.getAttribute('data-target-doc');
-            if (docName) {
-              AppState.selectedDocName = docName;
-              AppState.inspectorTab = 'corpus';
-              syncInspectorTabButtons();
-              renderInspector();
-            }
+            openCorpusDocument(tr.getAttribute('data-target-doc'));
           });
         });
       }
@@ -1599,12 +1612,7 @@
 
         tbody.querySelectorAll('tr.interactive-row').forEach(function (tr) {
           tr.addEventListener('click', function () {
-            AppState.selectedCountId = tr.getAttribute('data-count-id');
-            AppState.inspectorTab = 'evidence';
-            syncInspectorTabButtons();
-            renderGroundsTable(AppState.data.grounds || []);
-            renderInspector();
-            NodeMapEngine.render();
+            selectCount(tr.getAttribute('data-count-id'));
           });
         });
       }
@@ -1718,13 +1726,7 @@
         container.querySelectorAll('[data-jump-cite]').forEach(function (btn) {
           btn.addEventListener('click', function () {
             const raw = btn.getAttribute('data-jump-cite') || '';
-            const fname = raw.split(':')[0];
-            if (fname) {
-              AppState.selectedDocName = fname;
-              AppState.inspectorTab = 'corpus';
-              syncInspectorTabButtons();
-              renderInspector();
-            }
+            openCorpusDocument(raw.split(':')[0]);
           });
         });
       }
@@ -1732,6 +1734,21 @@
       /* =====================================================================
          4. 2D ANALYTICAL SVG PLOT: RATING SHIFT & PRICE-TECHNICAL TRADEOFF
       ===================================================================== */
+      function computeFactorRatingShift(factorId, prot, awd, grounds) {
+        const pEval = ratingToNumeric((prot.factor_ratings || {})[factorId]);
+        const aEval = ratingToNumeric((awd.factor_ratings || {})[factorId]);
+        const hasProtesterPenalty = grounds.some(function (g) {
+          return g.target_factor === factorId && (g.category_code === 'GR-01' || g.category_code === 'GR-02' || g.category_code === 'GR-06');
+        });
+        const hasWaiver = grounds.some(function (g) { return g.target_factor === factorId && g.category_code === 'GR-03'; });
+        const hasPastPerfFlaw = grounds.some(function (g) { return g.target_factor === factorId && g.category_code === 'GR-04'; });
+        const pLawful = hasProtesterPenalty ? 5.0 : pEval;
+        let aLawful = aEval;
+        if (hasWaiver) aLawful = 1.0;
+        else if (hasPastPerfFlaw) aLawful = 2.0;
+        return { pEval: pEval, pLawful: pLawful, aEval: aEval, aLawful: aLawful };
+      }
+
       function renderTradeoffSVG() {
         const wrap = document.getElementById('tradeoff-svg-container');
         if (!wrap) return;
@@ -1788,16 +1805,11 @@
           factors.forEach(function (f, i) {
             const fid = f.id;
             const cy = padT + bandH * (i + 0.5);
-            const pEval = ratingToNumeric((prot.factor_ratings || {})[fid]);
-            const aEval = ratingToNumeric((awd.factor_ratings || {})[fid]);
-
-            // Lawful re-evaluated score based on sustained protest counts
-            const hasUnstatedOnF = grounds.some(function (g) { return g.target_factor === fid && (g.category_code === 'GR-01' || g.category_code === 'GR-02' || g.category_code === 'GR-06'); });
-            const hasWaiverOnF = grounds.some(function (g) { return g.target_factor === fid && g.category_code === 'GR-03'; });
-            const hasPastPerfFlaw = grounds.some(function (g) { return g.target_factor === fid && g.category_code === 'GR-04'; });
-
-            const pLawful = hasUnstatedOnF ? 5.0 : pEval;
-            const aLawful = hasWaiverOnF ? 1.0 : (hasPastPerfFlaw ? 2.0 : aEval);
+            const shift = computeFactorRatingShift(fid, prot, awd, grounds);
+            const pEval = shift.pEval;
+            const aEval = shift.aEval;
+            const pLawful = shift.pLawful;
+            const aLawful = shift.aLawful;
 
             const xOf = function (v) { return padL + ((v - 1) / 4) * plotW; };
 
@@ -1848,15 +1860,11 @@
         factors.slice(0, 3).forEach(function (f, idxW) {
           const w = weights[idxW] || 0.2;
           wSum += w;
-          const pe = ratingToNumeric((prot.factor_ratings || {})[f.id]);
-          const ae = ratingToNumeric((awd.factor_ratings || {})[f.id]);
-          const hasUnst = grounds.some(function (g) { return g.target_factor === f.id && g.category_code === 'GR-01'; });
-          const hasWaiv = grounds.some(function (g) { return g.target_factor === f.id && g.category_code === 'GR-03'; });
-          const hasPP = grounds.some(function (g) { return g.target_factor === f.id && g.category_code === 'GR-04'; });
-          pEvalScore += w * pe;
-          pLawScore += w * (hasUnst ? 5.0 : pe);
-          aEvalScore += w * ae;
-          aLawScore += w * (hasWaiv ? 1.0 : (hasPP ? 2.0 : ae));
+          const shift = computeFactorRatingShift(f.id, prot, awd, grounds);
+          pEvalScore += w * shift.pEval;
+          pLawScore += w * shift.pLawful;
+          aEvalScore += w * shift.aEval;
+          aLawScore += w * shift.aLawful;
         });
         pEvalScore /= (wSum || 1); pLawScore /= (wSum || 1);
         aEvalScore /= (wSum || 1); aLawScore /= (wSum || 1);
@@ -1901,11 +1909,11 @@
 
       /* =====================================================================
          5. 3D EVIDENTIARY PROVENANCE NODE MAP (WebGL + 2D Software Fallback)
-            Deterministic coordinates; zero forbidden words anywhere.
       ===================================================================== */
       const NodeMapEngine = (function () {
         const glSurface = document.getElementById('node-webgl-surface');
         const ovSurface = document.getElementById('node-overlay-surface');
+        const ovCtx = ovSurface ? ovSurface.getContext('2d') : null;
         const stage = document.getElementById('node-map-stage');
         const hud = document.getElementById('node-renderer-hud');
         const tooltip = document.getElementById('node-tooltip');
@@ -1915,11 +1923,26 @@
         let glPosBuf = null;
         let glColBuf = null;
         let glSizeBuf = null;
+        let aPosLoc = -1;
+        let aColLoc = -1;
+        let aSizeLoc = -1;
         let usingWebGL = false;
+        let rafPending = false;
+        let lastHoveredNodeId = null;
 
         let nodes = [];
         let edges = [];
         let projectedNodes = [];
+
+        function scheduleRender() {
+          if (rafPending) return;
+          rafPending = true;
+          const raf = window.requestAnimationFrame || function (cb) { return setTimeout(cb, 16); };
+          raf(function () {
+            rafPending = false;
+            render();
+          });
+        }
 
         function initWebGL() {
           try {
@@ -1993,6 +2016,9 @@
           glPosBuf = gl.createBuffer();
           glColBuf = gl.createBuffer();
           glSizeBuf = gl.createBuffer();
+          aPosLoc = gl.getAttribLocation(glProgram, 'aPos');
+          aColLoc = gl.getAttribLocation(glProgram, 'aCol');
+          aSizeLoc = gl.getAttribLocation(glProgram, 'aSize');
           usingWebGL = true;
           hud.textContent = '3D WebGL Active | Drag to orbit | Scroll to zoom';
         }
@@ -2100,6 +2126,9 @@
             }
           });
 
+          nodes.forEach(function (n) { n._rgb = hexToRgb(n.color || '#0D9488'); });
+          edges.forEach(function (e) { e._rgb = hexToRgb(e.color || '#0D9488'); });
+
           render();
         }
 
@@ -2131,8 +2160,28 @@
           };
         }
 
+        function drawGlBatch(mode, pos, col, sizes) {
+          if (!pos.length) return;
+          gl.bindBuffer(gl.ARRAY_BUFFER, glPosBuf);
+          gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(pos), gl.DYNAMIC_DRAW);
+          gl.enableVertexAttribArray(aPosLoc);
+          gl.vertexAttribPointer(aPosLoc, 3, gl.FLOAT, false, 0, 0);
+
+          gl.bindBuffer(gl.ARRAY_BUFFER, glColBuf);
+          gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(col), gl.DYNAMIC_DRAW);
+          gl.enableVertexAttribArray(aColLoc);
+          gl.vertexAttribPointer(aColLoc, 4, gl.FLOAT, false, 0, 0);
+
+          gl.bindBuffer(gl.ARRAY_BUFFER, glSizeBuf);
+          gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(sizes), gl.DYNAMIC_DRAW);
+          gl.enableVertexAttribArray(aSizeLoc);
+          gl.vertexAttribPointer(aSizeLoc, 1, gl.FLOAT, false, 0, 0);
+
+          gl.drawArrays(mode, 0, pos.length / 3);
+        }
+
         function render() {
-          if (!stage) return;
+          if (!stage || !ovCtx) return;
           const rect = stage.getBoundingClientRect();
           const w = Math.max(200, Math.floor(rect.width));
           const h = Math.max(200, Math.floor(rect.height));
@@ -2145,15 +2194,24 @@
             }
           });
 
+          const selectedCountId = AppState.selectedCountId;
+          const connectedNodeIds = new Set();
+          if (selectedCountId) {
+            edges.forEach(function (e) {
+              if (e.count_id === selectedCountId) {
+                connectedNodeIds.add(e.from);
+                connectedNodeIds.add(e.to);
+              }
+            });
+          }
+
           const nodeLookup = {};
           projectedNodes = nodes.map(function (n) {
             const p = projectPoint(n, w, h);
             const activeFactor = AppState.factorFilter === 'ALL' || n.factor === AppState.factorFilter;
-            const activeCount = !AppState.selectedCountId ||
-              n.count_id === AppState.selectedCountId ||
-              edges.some(function (e) {
-                return e.count_id === AppState.selectedCountId && (e.from === n.id || e.to === n.id);
-              });
+            const activeCount = !selectedCountId ||
+              n.count_id === selectedCountId ||
+              connectedNodeIds.has(n.id);
             const dim = !(activeFactor && (n.tier === 'RFP Section L/M' || activeCount));
             const item = Object.assign({}, n, p, { dim: dim });
             nodeLookup[n.id] = item;
@@ -2171,11 +2229,6 @@
             gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
             gl.useProgram(glProgram);
 
-            const aPos = gl.getAttribLocation(glProgram, 'aPos');
-            const aCol = gl.getAttribLocation(glProgram, 'aCol');
-            const aSize = gl.getAttribLocation(glProgram, 'aSize');
-
-            // Draw structural edges
             const linePos = [];
             const lineCol = [];
             const lineSizes = [];
@@ -2183,65 +2236,31 @@
               const s = nodeLookup[e.from];
               const t = nodeLookup[e.to];
               if (!s || !t) return;
-              const rgb = hexToRgb(e.color || '#0D9488');
-              const isSelectedEdge = e.count_id && e.count_id === AppState.selectedCountId;
+              const rgb = e._rgb || hexToRgb(e.color || '#0D9488');
+              const isSelectedEdge = e.count_id && e.count_id === selectedCountId;
               const alpha = isSelectedEdge ? 0.88 : ((s.dim && t.dim) ? 0.14 : 0.42);
               linePos.push(s.ndcX, s.ndcY, s.z, t.ndcX, t.ndcY, t.z);
               lineCol.push(rgb[0] / 255, rgb[1] / 255, rgb[2] / 255, alpha, rgb[0] / 255, rgb[1] / 255, rgb[2] / 255, alpha);
               lineSizes.push(0.0, 0.0);
             });
+            drawGlBatch(gl.LINES, linePos, lineCol, lineSizes);
 
-            if (linePos.length) {
-              gl.bindBuffer(gl.ARRAY_BUFFER, glPosBuf);
-              gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(linePos), gl.DYNAMIC_DRAW);
-              gl.enableVertexAttribArray(aPos);
-              gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 0, 0);
-
-              gl.bindBuffer(gl.ARRAY_BUFFER, glColBuf);
-              gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(lineCol), gl.DYNAMIC_DRAW);
-              gl.enableVertexAttribArray(aCol);
-              gl.vertexAttribPointer(aCol, 4, gl.FLOAT, false, 0, 0);
-
-              gl.bindBuffer(gl.ARRAY_BUFFER, glSizeBuf);
-              gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(lineSizes), gl.DYNAMIC_DRAW);
-              gl.enableVertexAttribArray(aSize);
-              gl.vertexAttribPointer(aSize, 1, gl.FLOAT, false, 0, 0);
-
-              gl.drawArrays(gl.LINES, 0, linePos.length / 3);
-            }
-
-            // Draw 3D nodes
             const ptPos = [];
             const ptCol = [];
             const ptSizes = [];
             sortedNodes.forEach(function (n) {
-              const rgb = hexToRgb(n.color);
+              const rgb = n._rgb || hexToRgb(n.color);
               const alpha = n.dim ? 0.30 : 0.96;
-              const boost = (n.count_id && n.count_id === AppState.selectedCountId) ? 1.3 : 1.0;
+              const boost = (n.count_id && n.count_id === selectedCountId) ? 1.3 : 1.0;
               ptPos.push(n.ndcX, n.ndcY, n.z);
               ptCol.push(rgb[0] / 255, rgb[1] / 255, rgb[2] / 255, alpha);
               ptSizes.push(Math.max(8.0, n.radius * n.scale * boost * dpr * 1.45));
             });
-
-            if (ptPos.length) {
-              gl.bindBuffer(gl.ARRAY_BUFFER, glPosBuf);
-              gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(ptPos), gl.DYNAMIC_DRAW);
-              gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 0, 0);
-
-              gl.bindBuffer(gl.ARRAY_BUFFER, glColBuf);
-              gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(ptCol), gl.DYNAMIC_DRAW);
-              gl.vertexAttribPointer(aCol, 4, gl.FLOAT, false, 0, 0);
-
-              gl.bindBuffer(gl.ARRAY_BUFFER, glSizeBuf);
-              gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(ptSizes), gl.DYNAMIC_DRAW);
-              gl.vertexAttribPointer(aSize, 1, gl.FLOAT, false, 0, 0);
-
-              gl.drawArrays(gl.POINTS, 0, ptPos.length / 3);
-            }
+            drawGlBatch(gl.POINTS, ptPos, ptCol, ptSizes);
           }
 
           // 2D Overlay Surface: Labels, selection rings, AND full software projection fallback when !usingWebGL
-          const ctx = ovSurface.getContext('2d');
+          const ctx = ovCtx;
           ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
           ctx.clearRect(0, 0, w, h);
 
@@ -2349,7 +2368,7 @@
                 AppState.camera.yaw += dx * 0.0085;
                 AppState.camera.pitch = Math.max(-1.2, Math.min(1.2, AppState.camera.pitch + dy * 0.0085));
               }
-              render();
+              scheduleRender();
               return;
             }
 
@@ -2358,10 +2377,14 @@
               tooltip.style.display = 'block';
               tooltip.style.left = Math.min(rect.width - 250, Math.max(10, lx + 12)) + 'px';
               tooltip.style.top = Math.min(rect.height - 80, Math.max(10, ly + 12)) + 'px';
-              tooltip.innerHTML =
-                '<div class="mono" style="font-weight:600; font-size:11px; margin-bottom:2px;">' + escapeHtml(hit.label) + ' | ' + escapeHtml(hit.tier) + '</div>' +
-                '<div style="color:var(--text-secondary);">' + escapeHtml(hit.detail) + '</div>';
-            } else {
+              if (lastHoveredNodeId !== hit.id) {
+                lastHoveredNodeId = hit.id;
+                tooltip.innerHTML =
+                  '<div class="mono" style="font-weight:600; font-size:11px; margin-bottom:2px;">' + escapeHtml(hit.label) + ' | ' + escapeHtml(hit.tier) + '</div>' +
+                  '<div style="color:var(--text-secondary);">' + escapeHtml(hit.detail) + '</div>';
+              }
+            } else if (lastHoveredNodeId !== null) {
+              lastHoveredNodeId = null;
               tooltip.style.display = 'none';
             }
           });
@@ -2373,22 +2396,20 @@
               const hit = findNodeAt(ev.clientX - rect.left, ev.clientY - rect.top);
               if (hit) {
                 AppState.selectedNodeId = hit.id;
+                let targetCountId = AppState.selectedCountId;
                 if (hit.count_id) {
-                  AppState.selectedCountId = hit.count_id;
+                  targetCountId = hit.count_id;
                 } else if (hit.category_code) {
                   const g = (AppState.data.grounds || []).find(function (x) { return x.category_code === hit.category_code; });
-                  if (g) AppState.selectedCountId = g.count_id;
+                  if (g) targetCountId = g.count_id;
                 }
-                AppState.inspectorTab = 'evidence';
-                syncInspectorTabButtons();
-                renderGroundsTable(AppState.data.grounds || []);
-                renderInspector();
-                render();
+                selectCount(targetCountId);
               }
             }
           });
 
           ovSurface.addEventListener('pointerleave', function () {
+            lastHoveredNodeId = null;
             tooltip.style.display = 'none';
           });
 
@@ -2396,10 +2417,10 @@
             ev.preventDefault();
             const factor = ev.deltaY > 0 ? 0.92 : 1.08;
             AppState.camera.zoom = Math.max(0.55, Math.min(2.2, AppState.camera.zoom * factor));
-            render();
+            scheduleRender();
           }, { passive: false });
 
-          window.addEventListener('resize', render);
+          window.addEventListener('resize', scheduleRender);
         }
 
         initWebGL();
@@ -2508,14 +2529,19 @@
       }
 
       async function extractPdfBrowser(arrayBuffer) {
-        const rawLatin = new TextDecoder('latin1').decode(new Uint8Array(arrayBuffer));
+        const latinDecoder = new TextDecoder('latin1');
+        const rawLatin = latinDecoder.decode(new Uint8Array(arrayBuffer));
         const chunks = [];
         const literalRe = /\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj/g;
-        let m;
-        while ((m = literalRe.exec(rawLatin)) !== null) {
-          const s = m[1].replace(/\\([()\\])/g, '$1').trim();
-          if (s) chunks.push(s);
-        }
+        const collectLiterals = function (text) {
+          literalRe.lastIndex = 0;
+          let m;
+          while ((m = literalRe.exec(text)) !== null) {
+            const s = m[1].replace(/\\([()\\])/g, '$1').trim();
+            if (s) chunks.push(s);
+          }
+        };
+        collectLiterals(rawLatin);
         if (chunks.length > 5) return chunks.join('\n');
         // Attempt DecompressionStream on FlateDecode streams
         if (typeof DecompressionStream !== 'undefined') {
@@ -2539,12 +2565,7 @@
               writer.write(slice);
               writer.close();
               const dec = await new Response(ds.readable).arrayBuffer();
-              const txt = new TextDecoder('latin1').decode(dec);
-              let lm;
-              while ((lm = literalRe.exec(txt)) !== null) {
-                const clean = lm[1].replace(/\\([()\\])/g, '$1').trim();
-                if (clean) chunks.push(clean);
-              }
+              collectLiterals(latinDecoder.decode(dec));
             } catch (_) {}
           }
         }
@@ -2569,43 +2590,39 @@
         return text;
       }
 
+      const ROLE_LABELS_JS = {
+        structured_bundle: 'Structured Audit JSON',
+        debriefing: 'Post-Award Debriefing & Q&A',
+        ssdd: 'Source Selection Decision (SSDD)',
+        tet_report: 'TET Consensus Evaluation Report',
+        solicitation: 'Solicitation / RFP (Sections L & M)',
+        discussions: 'Discussions & Evaluation Notices',
+        oci: 'OCI Disclosure / Mitigation Record',
+        cost_realism: 'Cost / Price Realism Evaluation',
+        awardee_proposal: 'Awardee Proposal Submission',
+        protester_proposal: 'Protester Proposal Submission',
+        offeror_proposal: 'Offeror Proposal Submission',
+        supplemental: 'Supplemental Procurement Record'
+      };
+
       function classifyRoleClient(filename, text, manualRole) {
-        if (manualRole && manualRole !== 'auto') {
-          const labels = {
-            solicitation: 'Solicitation / RFP (Sections L & M)',
-            protester_proposal: 'Protester Proposal Submission',
-            awardee_proposal: 'Awardee Proposal Submission',
-            tet_report: 'TET Consensus Evaluation Report',
-            ssdd: 'Source Selection Decision (SSDD)',
-            debriefing: 'Post-Award Debriefing & Q&A',
-            discussions: 'Discussions & Evaluation Notices',
-            oci: 'OCI Disclosure / Mitigation Record',
-            cost_realism: 'Cost / Price Realism Evaluation'
-          };
-          return { role: manualRole, role_label: labels[manualRole] || 'Procurement Record' };
-        }
+        const makeRole = function (role) {
+          return { role: role, role_label: ROLE_LABELS_JS[role] || 'Procurement Record' };
+        };
+        if (manualRole && manualRole !== 'auto') return makeRole(manualRole);
         const fn = filename.toLowerCase();
         const hd = text.slice(0, 3000).toLowerCase();
-        if (fn.endsWith('.json')) return { role: 'structured_bundle', role_label: 'Structured Audit JSON' };
-        if (fn.includes('debrief') || hd.includes('post-award debriefing') || hd.includes('far 15.506'))
-          return { role: 'debriefing', role_label: 'Post-Award Debriefing & Q&A' };
-        if (fn.includes('ssdd') || hd.includes('source selection decision'))
-          return { role: 'ssdd', role_label: 'Source Selection Decision (SSDD)' };
-        if (/tet|technical_evaluation|consensus|scorecard/.test(fn) || hd.includes('technical evaluation team') || hd.includes('consensus evaluation'))
-          return { role: 'tet_report', role_label: 'TET Consensus Evaluation Report' };
-        if (/rfp|solicitation|section_l|section_m|amendment/.test(fn) || hd.includes('# section l') || hd.includes('section l &') || hd.includes('instructions to offerors'))
-          return { role: 'solicitation', role_label: 'Solicitation / RFP (Sections L & M)' };
-        if (/discussion|eval_notice|en_|fpr/.test(fn) || hd.includes('evaluation notice') || hd.includes('15.306'))
-          return { role: 'discussions', role_label: 'Discussions & Evaluation Notices' };
-        if (fn.includes('oci') || hd.includes('conflict of interest') || hd.includes('far 9.5'))
-          return { role: 'oci', role_label: 'OCI Disclosure / Mitigation Record' };
-        if (fn.includes('realism') || hd.includes('price realism') || hd.includes('cost realism') || hd.includes('15.404-1(d)'))
-          return { role: 'cost_realism', role_label: 'Cost / Price Realism Evaluation' };
-        if (fn.includes('awardee') || hd.includes('non-incumbent awardee') || hd.includes('role: awardee'))
-          return { role: 'awardee_proposal', role_label: 'Awardee Proposal Submission' };
-        if (fn.includes('protester') || fn.includes('incumbent') || hd.includes('protester') || hd.includes('incumbent prime'))
-          return { role: 'protester_proposal', role_label: 'Protester Proposal Submission' };
-        return { role: 'supplemental', role_label: 'Supplemental Procurement Record' };
+        if (fn.endsWith('.json')) return makeRole('structured_bundle');
+        if (fn.includes('debrief') || hd.includes('post-award debriefing') || hd.includes('far 15.506')) return makeRole('debriefing');
+        if (fn.includes('ssdd') || hd.includes('source selection decision')) return makeRole('ssdd');
+        if (/tet|technical_evaluation|consensus|scorecard/.test(fn) || hd.includes('technical evaluation team') || hd.includes('consensus evaluation')) return makeRole('tet_report');
+        if (/rfp|solicitation|section_l|section_m|amendment/.test(fn) || hd.includes('# section l') || hd.includes('section l &') || hd.includes('instructions to offerors')) return makeRole('solicitation');
+        if (/discussion|eval_notice|en_|fpr/.test(fn) || hd.includes('evaluation notice') || hd.includes('15.306')) return makeRole('discussions');
+        if (fn.includes('oci') || hd.includes('conflict of interest') || hd.includes('far 9.5')) return makeRole('oci');
+        if (fn.includes('realism') || hd.includes('price realism') || hd.includes('cost realism') || hd.includes('15.404-1(d)')) return makeRole('cost_realism');
+        if (fn.includes('awardee') || hd.includes('non-incumbent awardee') || hd.includes('role: awardee')) return makeRole('awardee_proposal');
+        if (fn.includes('protester') || fn.includes('incumbent') || hd.includes('protester') || hd.includes('incumbent prime')) return makeRole('protester_proposal');
+        return makeRole('supplemental');
       }
 
       function parseDollarJS(str) {
@@ -2743,6 +2760,15 @@
         }).filter(function (t) {
           return t.length > 2 && t !== 'and' && t !== 'or' && t !== 'not';
         });
+        const countOccurrences = function (haystack, needle) {
+          let cnt = 0;
+          let pos = haystack.indexOf(needle);
+          while (pos !== -1) {
+            cnt++;
+            pos = haystack.indexOf(needle, pos + needle.length);
+          }
+          return cnt;
+        };
         const scored = [];
         const keys = Object.keys(cleanDocs);
         for (let i = 0; i < keys.length; i++) {
@@ -2750,17 +2776,11 @@
           const body = cleanDocs[docName];
           let score = 0;
           for (let j = 0; j < exactPhrases.length; j++) {
-            const phrase = exactPhrases[j];
-            let pos = body.indexOf(phrase);
-            let cnt = 0;
-            while (pos !== -1) { cnt++; pos = body.indexOf(phrase, pos + phrase.length); }
+            const cnt = countOccurrences(body, exactPhrases[j]);
             if (cnt > 0) score += 20.0 + 5.0 * cnt;
           }
           for (let k = 0; k < tokens.length; k++) {
-            const tok = tokens[k];
-            let pos = body.indexOf(tok);
-            let cnt = 0;
-            while (pos !== -1) { cnt++; pos = body.indexOf(tok, pos + tok.length); }
+            const cnt = countOccurrences(body, tokens[k]);
             if (cnt > 0) score += 1.0 + Math.log(cnt + 1);
           }
           if (score > 0) scored.push([docName, Math.round(score * 100) / 100]);
@@ -2820,11 +2840,10 @@
             hit_opt: ho
           };
         });
-        const denom = total || 1;
         return {
-          naive: { hits: nHits, total: total, accuracy: total ? Math.round((nHits / denom) * 1000) / 10 : 0.0 },
-          ui_direct: { hits: uHits, total: total, accuracy: total ? Math.round((uHits / denom) * 1000) / 10 : 0.0 },
-          optimized: { hits: oHits, total: total, accuracy: total ? Math.round((oHits / denom) * 1000) / 10 : 0.0 },
+          naive: { hits: nHits, total: total, accuracy: total ? Math.round((nHits / total) * 1000) / 10 : 0.0 },
+          ui_direct: { hits: uHits, total: total, accuracy: total ? Math.round((uHits / total) * 1000) / 10 : 0.0 },
+          optimized: { hits: oHits, total: total, accuracy: total ? Math.round((oHits / total) * 1000) / 10 : 0.0 },
           details: details
         };
       }
@@ -2838,25 +2857,26 @@
         for (let i = 0; i < lines.length - 1; i++) {
           const ln = lines[i].trim();
           const sep = lines[i + 1].trim();
-          if (ln.startsWith('|') && ln.endsWith('|') && /^\|[\s:\-\|]+\|$/.test(sep)) {
-            const headers = ln.replace(/^\||\|$/g, '').split('|').map(function (c) { return c.replace(/\*+/g, '').trim(); });
-            for (let r = i + 2; r < lines.length; r++) {
-              const rln = lines[r].trim();
-              if (!rln.startsWith('|') || !rln.endsWith('|')) break;
-              const vals = rln.replace(/^\||\|$/g, '').split('|').map(function (c) { return c.replace(/\*+/g, '').trim(); });
-              const rowLow = (vals[0] || '').toLowerCase();
-              const isProt = pTok && rowLow.indexOf(pTok) !== -1;
-              const isAwd = aTok && rowLow.indexOf(aTok) !== -1;
-              if (!isProt && !isAwd) continue;
-              const target = isProt ? pRatings : aRatings;
-              headers.forEach(function (h, ci) {
-                const fm = h.match(/Factor\s*(\d+)/i);
-                if (fm && !/price|cost/i.test(h) && vals[ci]) {
-                  const fid = 'Factor ' + fm[1];
-                  if (!target[fid]) target[fid] = vals[ci];
-                }
-              });
-            }
+          if (!ln.startsWith('|') || !ln.endsWith('|') || !/^\|[\s:\-\|]+\|$/.test(sep)) continue;
+          const headers = ln.replace(/^\||\|$/g, '').split('|').map(function (c) { return c.replace(/\*+/g, '').trim(); });
+          const factorCols = [];
+          headers.forEach(function (h, ci) {
+            const fm = h.match(/Factor\s*(\d+)/i);
+            if (fm && !/price|cost/i.test(h)) factorCols.push([ci, 'Factor ' + fm[1]]);
+          });
+          for (let r = i + 2; r < lines.length; r++) {
+            const rln = lines[r].trim();
+            if (!rln.startsWith('|') || !rln.endsWith('|')) break;
+            const vals = rln.replace(/^\||\|$/g, '').split('|').map(function (c) { return c.replace(/\*+/g, '').trim(); });
+            const rowLow = (vals[0] || '').toLowerCase();
+            const isProt = pTok && rowLow.indexOf(pTok) !== -1;
+            const isAwd = aTok && rowLow.indexOf(aTok) !== -1;
+            if (!isProt && !isAwd) continue;
+            const target = isProt ? pRatings : aRatings;
+            factorCols.forEach(function (pair) {
+              const cellVal = vals[pair[0]];
+              if (cellVal && !target[pair[1]]) target[pair[1]] = cellVal;
+            });
           }
         }
         lines.forEach(function (line) {
@@ -2896,10 +2916,14 @@
         const byRole = function (r) {
           return stagedDocs.filter(function (d) { return d.role === r; }).map(function (d) { return d.content; }).join('\n\n');
         };
-        const rfpText = byRole('solicitation') || allText;
-        const tetText = byRole('tet_report') || allText;
-        const ssddText = byRole('ssdd') || allText;
-        const debText = byRole('debriefing') || allText;
+        const rfpRaw = byRole('solicitation');
+        const tetRaw = byRole('tet_report');
+        const ssddRaw = byRole('ssdd');
+        const debRaw = byRole('debriefing');
+        const rfpText = rfpRaw || allText;
+        const tetText = tetRaw || allText;
+        const ssddText = ssddRaw || allText;
+        const debText = debRaw || allText;
         const pPropText = byRole('protester_proposal');
         const aPropText = byRole('awardee_proposal');
 
@@ -2910,7 +2934,8 @@
         const ovAwdName = document.getElementById('override-awd-name').value.trim();
         const ovAwdPrice = parseDollarJS(document.getElementById('override-awd-price').value.trim());
 
-        const solMatch = (rfpText + '\n' + allText).match(/(?:SOLICITATION(?:\s+NO\.)?|RFP(?:\s+NO\.)?)\s*[:#\-]?\s*`?((?=[A-Z0-9\-_]*\d)[A-Z0-9][A-Z0-9\-_]{4,})`?/i);
+        const solRe = /(?:SOLICITATION(?:\s+NO\.)?|RFP(?:\s+NO\.)?)\s*[:#\-]?\s*`?((?=[A-Z0-9\-_]*\d)[A-Z0-9][A-Z0-9\-_]{4,})`?/i;
+        const solMatch = rfpText.match(solRe) || (rfpText !== allText ? allText.match(solRe) : null);
         const solId = ovSol || (solMatch ? solMatch[1] : 'USER-CORPUS-001');
 
         const titleMatch = allText.match(/(?:##\s*Title|\*\*Program\*\*|\*\*Procurement\*\*|Program Title|Title)\s*:\s*([^\n\r]+)/i);
@@ -2919,21 +2944,24 @@
         const agencyMatch = allText.match(/(?:Issuing Agency|Contracting Agency|Agency)\*?\*?\s*:\s*([^\n\r]+)/i);
         const agency = agencyMatch ? agencyMatch[1].replace(/\*+/g, '').trim() : 'Federal Contracting Agency';
 
-        const findName = function (txt, regexes, fallback) {
-          for (let r of regexes) {
-            const m = txt.match(r);
-            if (m && m[1]) return m[1].replace(/\*+/g, '').replace(/\s*\(.*$/, '').trim();
+        const findName = function (sources, regexes, fallback) {
+          for (const txt of sources) {
+            if (!txt) continue;
+            for (const r of regexes) {
+              const m = txt.match(r);
+              if (m && m[1]) return m[1].replace(/\*+/g, '').replace(/\s*\(.*$/, '').trim();
+            }
           }
           return fallback;
         };
 
-        const protName = ovProtName || findName(pPropText + '\n' + debText + '\n' + allText, [
+        const protName = ovProtName || findName([pPropText, debRaw, allText], [
           /\*\*Offeror\*\*\s*:\s*([^\n\r|(]+)/i,
           /\*\*TO\*\*\s*:\s*([^\n\r]+)/i,
           /Protester\s*[:\-]\s*\*?\*?([^\n\r|(]+)/i
         ], 'Protester Offeror');
 
-        const awdName = ovAwdName || findName(aPropText + '\n' + ssddText + '\n' + allText, [
+        const awdName = ovAwdName || findName([aPropText, ssddRaw, allText], [
           /\*?\*?Awardee\*?\*?\s*[:\-]\s*\*?\*?([^\n\r|(]+)/i,
           /select\s+\*?\*?([A-Z][A-Za-z0-9\s,&.\-]+?(?:Inc\.|LLC|Corp\.|Systems|Solutions|Technologies|Group))\*?\*?\s+for\s+award/i,
           /awarded\s+to\s+\*?\*?([A-Z][A-Za-z0-9\s,&.\-]+?(?:Inc\.|LLC|Corp\.|Systems|Solutions|Technologies|Group))\*?\*?/i,
@@ -2952,20 +2980,28 @@
 
         // Extract Factors
         const factors = [];
-        const fRe = /(Factor\s+\d+)\s*[:\u2013\-]\s*([^\n\r*|]+)/gi;
+        const fRe = /Factor\s+(\d+)\s*[:\u2013\-]\s*([^\n\r*|]+)/gi;
         const seenF = {};
-        let fm;
-        while ((fm = fRe.exec(rfpText + '\n' + allText)) !== null) {
-          const fid = 'Factor ' + fm[1].match(/\d+/)[0];
-          const fname = fm[2].replace(/\*+/g, '').trim();
-          if (!seenF[fid] && fname.length > 2) {
-            seenF[fid] = true;
-            factors.push({
-              id: fid,
-              name: fname,
-              weight_rank: parseInt(fid.match(/\d+/)[0], 10),
-              relative_importance: fid === 'Factor 1' ? 'Most Important' : (fname.toLowerCase().includes('price') || fname.toLowerCase().includes('cost') ? 'Significantly Less Important' : 'Evaluated Factor')
-            });
+        const factorSources = rfpRaw ? [rfpRaw, allText] : [allText];
+        for (const src of factorSources) {
+          fRe.lastIndex = 0;
+          let fm;
+          while ((fm = fRe.exec(src)) !== null) {
+            const rank = parseInt(fm[1], 10);
+            const fid = 'Factor ' + rank;
+            const fname = fm[2].replace(/\*+/g, '').trim();
+            if (!seenF[fid] && fname.length > 2) {
+              seenF[fid] = true;
+              let relImp = 'Evaluated Factor';
+              if (fid === 'Factor 1') relImp = 'Most Important';
+              else if (fname.toLowerCase().includes('price') || fname.toLowerCase().includes('cost')) relImp = 'Significantly Less Important';
+              factors.push({
+                id: fid,
+                name: fname,
+                weight_rank: rank,
+                relative_importance: relImp
+              });
+            }
           }
         }
         if (!factors.length) {
@@ -2978,11 +3014,13 @@
         }
         factors.sort(function (a, b) { return a.weight_rank - b.weight_rank; });
 
-        // Cite finder
+        // Cite finder (pre-checks doc body and lazily caches split lines per doc)
+        const docLinesCache = {};
         const findCite = function (rePat) {
           const rx = new RegExp(rePat, 'i');
-          for (let doc of stagedDocs) {
-            const lines = doc.content.split('\n');
+          for (const doc of stagedDocs) {
+            if (!rx.test(doc.content)) continue;
+            const lines = docLinesCache[doc.filename] || (docLinesCache[doc.filename] = doc.content.split('\n'));
             for (let li = 0; li < lines.length; li++) {
               if (rx.test(lines[li])) return doc.filename + ':L' + (li + 1);
             }
@@ -2998,7 +3036,8 @@
         const aShort = awdName.split(' ')[0].replace(/,/g, '');
 
         // 1. Unstated Criteria (GR-01)
-        const unstatedM = (tetText + '\n' + debText).match(/(?:did not propose|failure to include|lacking)\s+([^\n."]+)/i);
+        const unstatedRe = /(?:did not propose|failure to include|lacking)\s+([^\n."]+)/i;
+        const unstatedM = tetText.match(unstatedRe) || (debText !== tetText ? debText.match(unstatedRe) : null);
         if (/unstated|not mention|neither section l nor section m|undisclosed/i.test(allText) || unstatedM) {
           const feat = unstatedM ? unstatedM[1].trim() : 'undisclosed technical feature';
           const cite = findCite('Significant Weakness|unstated|did not propose');
@@ -3082,7 +3121,7 @@
         }
 
         // 4. Disparate Treatment (GR-02)
-        if (/disparate treatment|identical feature|unequal evaluation|praised awardee.*penalized protester/i.test(allText) && !grounds.some(function (g) { return g.category_code === 'GR-02'; })) {
+        if (/disparate treatment|identical feature|unequal evaluation|praised awardee.*penalized protester/i.test(allText)) {
           const cite = findCite('disparate|identical|unequal');
           grounds.push({
             count_id: nextCountId(),
@@ -3247,7 +3286,11 @@
         const debConc = ovDebIso || parseFlexDateJS((debText.match(/(?:delivered|concluded)[^\n]*?(?:by|on|:)\s*([^\n.]+)/i) || [])[1]) || debRecv;
         const deadlines = calcDeadlinesJS(debRecv, debConc);
 
-        const extractedRatings = extractFactorRatingsJS(tetText + '\n' + ssddText + '\n' + debText, protName, awdName, factors);
+        const ratingChunks = [];
+        [tetText, ssddText, debText].forEach(function (chunk) {
+          if (chunk && ratingChunks.indexOf(chunk) === -1) ratingChunks.push(chunk);
+        });
+        const extractedRatings = extractFactorRatingsJS(ratingChunks.join('\n'), protName, awdName, factors);
         const factorRatingsProt = extractedRatings.prot;
         const factorRatingsAwd = extractedRatings.awd;
 
@@ -3448,11 +3491,7 @@
             content: '**DATE OF DEBRIEFING DELIVERY**: September 14, 2026\nAgency written answers delivered on September 18, 2026.\nSource Selection Authority selected Stratos Systems for award in the amount of $96,100,000.00 under a best value tradeoff.'
           }
         ];
-        document.getElementById('override-sol-id').value = '';
-        document.getElementById('override-prot-name').value = '';
-        document.getElementById('override-awd-name').value = '';
-        document.getElementById('override-prot-price').value = '';
-        document.getElementById('override-awd-price').value = '';
+        clearOverrideInputs();
         document.getElementById('override-debrief-end').value = '2026-09-18';
         renderStagedList();
         const computed = runClientSideAudit(AppState.stagedDocs);
@@ -3460,13 +3499,17 @@
         document.getElementById('loader-status-msg').textContent = 'Loaded & audited USAF FA8730-26-R-0042 multi-document corpus (' + computed.grounds.length + ' counts).';
       });
 
-      document.getElementById('btn-reset-baseline').addEventListener('click', function () {
-        AppState.stagedDocs = [];
+      function clearOverrideInputs() {
         ['override-sol-id', 'override-debrief-end', 'override-prot-name', 'override-prot-price', 'override-awd-name', 'override-awd-price'].forEach(function (id) {
           document.getElementById(id).value = '';
         });
+      }
+
+      document.getElementById('btn-reset-baseline').addEventListener('click', function () {
+        AppState.stagedDocs = [];
+        clearOverrideInputs();
         renderStagedList();
-        window.updateDashboardData(JSON.parse(JSON.stringify(BaselinePayload)));
+        window.updateDashboardData(clonePayload(BaselinePayload));
         document.getElementById('loader-status-msg').textContent = 'Restored workspace baseline corpus.';
       });
 
@@ -3529,7 +3572,14 @@
           document.querySelectorAll('[data-factor-filter]').forEach(function (b) {
             b.classList.toggle('active', b === btn);
           });
-          renderAll();
+          const idx = AppState.data.procurement_index || {};
+          const prot = (idx.offerors && idx.offerors.protester) || { name: 'Protester', short_name: 'Protester' };
+          const awd = (idx.offerors && idx.offerors.awardee) || { name: 'Awardee', short_name: 'Awardee' };
+          const prevSel = AppState.selectedCountId;
+          renderComplianceTable(idx.compliance_rows || [], prot.short_name || prot.name.split(' ')[0], awd.short_name || awd.name.split(' ')[0]);
+          renderGroundsTable(AppState.data.grounds || []);
+          if (AppState.selectedCountId !== prevSel) renderInspector();
+          NodeMapEngine.render();
         });
       });
 
@@ -3551,19 +3601,23 @@
         });
       });
 
+      const CAMERA_PRESETS = {
+        iso: { yaw: -0.48, pitch: 0.30, zoom: 0.78 },
+        reset: { yaw: -0.48, pitch: 0.30, zoom: 0.78 },
+        factor: { yaw: 0.0, pitch: 0.08, zoom: 0.82 },
+        tier: { yaw: -1.35, pitch: 0.62, zoom: 0.80 }
+      };
+
       document.querySelectorAll('[data-cam-preset]').forEach(function (btn) {
         btn.addEventListener('click', function () {
           const p = btn.getAttribute('data-cam-preset');
           document.querySelectorAll('[data-cam-preset]').forEach(function (b) {
             b.classList.toggle('active', b === btn && p !== 'reset');
           });
-          if (p === 'iso' || p === 'reset') {
-            AppState.camera.yaw = -0.48; AppState.camera.pitch = 0.30; AppState.camera.zoom = 0.78; AppState.camera.panX = 0; AppState.camera.panY = 0;
+          const preset = CAMERA_PRESETS[p];
+          if (preset) {
+            Object.assign(AppState.camera, preset, { panX: 0, panY: 0 });
             if (p === 'reset') document.querySelector('[data-cam-preset="iso"]').classList.add('active');
-          } else if (p === 'factor') {
-            AppState.camera.yaw = 0.0; AppState.camera.pitch = 0.08; AppState.camera.zoom = 0.82; AppState.camera.panX = 0; AppState.camera.panY = 0;
-          } else if (p === 'tier') {
-            AppState.camera.yaw = -1.35; AppState.camera.pitch = 0.62; AppState.camera.zoom = 0.80; AppState.camera.panX = 0; AppState.camera.panY = 0;
           }
           NodeMapEngine.render();
         });
@@ -3613,14 +3667,15 @@
       if (qTheme === 'light' || qTheme === 'dark' || qTheme === 'system') {
         AppState.themeMode = qTheme;
       }
-      applyTheme(AppState.themeMode, false);
-      renderAll();
+      applyTheme(AppState.themeMode, false, true);
       if (params.get('drawer') === '1') {
         document.getElementById('corpus-drawer').classList.add('open');
         renderStagedList();
       }
       if (params.get('preset') === 'dod') {
         document.getElementById('btn-load-dod-preset').click();
+      } else {
+        renderAll();
       }
     })();
   </script>

@@ -8,19 +8,23 @@ solicitation baselines, mandatory minimums, offeror ratings/metrics, quantitativ
 compliance matrices, and statutory debriefing timelines.
 """
 
+import argparse
+import csv
+import importlib
+import io
+import json
 import os
 import re
-import sys
-import csv
-import io
-import html
-import json
-import zlib
-import zipfile
+import stat
 import subprocess
+import sys
+import zipfile
+import zlib
 import xml.etree.ElementTree as ET
+from collections import Counter
 from datetime import datetime
-from typing import Dict, Any, List, Optional, Tuple
+from html.parser import HTMLParser
+from typing import Any, Dict, List, Optional, Tuple
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT_DIR = os.path.abspath(os.path.join(SCRIPT_DIR, ".."))
@@ -29,6 +33,48 @@ DEFAULT_DATA_DIR = os.path.join(ROOT_DIR, "synthetic_data")
 SUPPORTED_EXTENSIONS = (
     ".md", ".txt", ".json", ".csv", ".tsv", ".html", ".htm", ".xml", ".docx", ".pdf"
 )
+
+_W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_W_BODY = f"{_W_NS}body"
+_W_P = f"{_W_NS}p"
+_W_TBL = f"{_W_NS}tbl"
+_W_TR = f"{_W_NS}tr"
+_W_TC = f"{_W_NS}tc"
+_W_T = f"{_W_NS}t"
+
+_DATE_ISO_RE = re.compile(r"\b(20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b")
+_DATE_SLASH_RE = re.compile(r"\b(0?[1-9]|1[0-2])/(0?[1-9]|[12]\d|3[01])/(20\d{2})\b")
+_DATE_NAMED_RE = re.compile(
+    r"\b(January|February|March|April|May|June|July|August|September|October|November|December|"
+    r"Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\.?\s+(\d{1,2}),?\s+(20\d{2})\b",
+    re.IGNORECASE,
+)
+_DOLLAR_RE = re.compile(
+    r"\$\s*([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?|[0-9]+(?:\.[0-9]+)?)\s*(million|billion|m|b|k)?\b",
+    re.IGNORECASE,
+)
+_PDF_STREAM_RE = re.compile(rb"stream\r?\n(.*?)\r?\nendstream", re.DOTALL)
+_PDF_TJ_RE = re.compile(r"\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj")
+_PDF_TJ_ARR_RE = re.compile(r"\[(.*?)\]\s*TJ", re.DOTALL)
+_PDF_LIT_RE = re.compile(r"\(([^()\\]*(?:\\.[^()\\]*)*)\)")
+_PDF_UNESCAPE_RE = re.compile(r"\\([()\\])")
+_TABLE_SEP_RE = re.compile(r"^\|[\s:\-\|]+\|$")
+_FACTOR_NUM_RE = re.compile(r"Factor\s*(\d+)", re.IGNORECASE)
+_SLA_MIN_RE = re.compile(r"minimum\s+[^\n.]*?(\d{2}\.\d+)%", re.IGNORECASE)
+_PP_THRESH_RE = re.compile(
+    r"(?:total\s+contract\s+)?value\s*>=\s*(\$[0-9,]+(?:\.[0-9]+)?(?:\s*(?:M|million))?)",
+    re.IGNORECASE,
+)
+
+_WORD_NUMS: Dict[str, int] = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+    "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15,
+}
+_WORD_YEARS_RE = re.compile(r"\b(" + "|".join(_WORD_NUMS) + r")\b\s+years?", re.IGNORECASE)
+
+_PDF_READER_PROBE_DONE = False
+_PDF_READER_CLS: Any = None
 
 ROLE_LABELS: Dict[str, str] = {
     "structured_bundle": "Structured Audit JSON",
@@ -84,22 +130,17 @@ def parse_flexible_date(text: str) -> Optional[str]:
     """Extracts and normalizes a calendar-valid date string into YYYY-MM-DD format."""
     if not text:
         return None
-    for iso in re.finditer(r"\b(20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b", text):
+    for iso in _DATE_ISO_RE.finditer(text):
         valid = _valid_iso_date(int(iso.group(1)), int(iso.group(2)), int(iso.group(3)))
         if valid:
             return valid
 
-    for slash in re.finditer(r"\b(0?[1-9]|1[0-2])/(0?[1-9]|[12]\d|3[01])/(20\d{2})\b", text):
+    for slash in _DATE_SLASH_RE.finditer(text):
         valid = _valid_iso_date(int(slash.group(3)), int(slash.group(1)), int(slash.group(2)))
         if valid:
             return valid
 
-    for named in re.finditer(
-        r"\b(January|February|March|April|May|June|July|August|September|October|November|December|"
-        r"Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\.?\s+(\d{1,2}),?\s+(20\d{2})\b",
-        text,
-        re.IGNORECASE,
-    ):
+    for named in _DATE_NAMED_RE.finditer(text):
         m = MONTH_MAP.get(named.group(1).lower().rstrip("."))
         if m:
             valid = _valid_iso_date(int(named.group(3)), m, int(named.group(2)))
@@ -112,11 +153,7 @@ def parse_dollar_amount(raw: str) -> Optional[float]:
     """Parses strings like '$94,500,000.00', '$82.2M', '$50 million' into float dollars."""
     if not raw:
         return None
-    m = re.search(
-        r"\$\s*([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?|[0-9]+(?:\.[0-9]+)?)\s*(million|billion|m|b|k)?\b",
-        raw,
-        re.IGNORECASE,
-    )
+    m = _DOLLAR_RE.search(raw)
     if not m:
         return None
     num = float(m.group(1).replace(",", ""))
@@ -128,6 +165,24 @@ def parse_dollar_amount(raw: str) -> Optional[float]:
     elif suffix == "k":
         num *= 1_000.0
     return num
+
+
+def derive_short_name(name: str) -> str:
+    """Returns a concise display short name from an offeror's full legal name."""
+    parts = name.split()
+    return parts[0].rstrip(",") if parts else name
+
+
+def extract_sla_threshold(rfp_text: str) -> Optional[float]:
+    """Extracts mandatory minimum availability SLA percentage from RFP text."""
+    m = _SLA_MIN_RE.search(rfp_text)
+    return float(m.group(1)) if m else None
+
+
+def extract_past_perf_threshold(rfp_text: str) -> Optional[float]:
+    """Extracts mandatory past-performance dollar threshold from RFP text."""
+    m = _PP_THRESH_RE.search(rfp_text)
+    return parse_dollar_amount(m.group(1)) if m else None
 
 
 def format_currency(amount: Optional[float]) -> str:
@@ -153,37 +208,74 @@ def extract_text_from_docx(filepath: str) -> str:
     """Extracts plain text and table rows from a .docx archive using stdlib only."""
     lines: List[str] = []
     with zipfile.ZipFile(filepath, "r") as zf:
-        if "word/document.xml" not in zf.namelist():
+        try:
+            xml_bytes = zf.read("word/document.xml")
+        except KeyError:
             return ""
-        xml_bytes = zf.read("word/document.xml")
     root = ET.fromstring(xml_bytes)
-    ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
-    body = root.find("w:body", ns)
+    body = root.find(_W_BODY)
     if body is None:
         return ""
     for child in body:
-        tag = child.tag.split("}")[-1]
-        if tag == "p":
-            texts = [t.text for t in child.findall(".//w:t", ns) if t.text]
+        if child.tag == _W_P:
+            texts = [t.text for t in child.iter(_W_T) if t.text]
             if texts:
                 lines.append("".join(texts))
-        elif tag == "tbl":
-            for row in child.findall(".//w:tr", ns):
-                cells = []
-                for cell in row.findall(".//w:tc", ns):
-                    ctext = "".join(t.text for t in cell.findall(".//w:t", ns) if t.text).strip()
-                    cells.append(ctext)
+        elif child.tag == _W_TBL:
+            for row in child.iter(_W_TR):
+                cells = [
+                    "".join(t.text for t in cell.iter(_W_T) if t.text).strip()
+                    for cell in row.iter(_W_TC)
+                ]
                 if any(cells):
                     lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines)
 
 
+def _get_pdf_reader_cls() -> Any:
+    global _PDF_READER_PROBE_DONE, _PDF_READER_CLS
+    if not _PDF_READER_PROBE_DONE:
+        for mod_name in ("pypdf", "PyPDF2"):
+            try:
+                _PDF_READER_CLS = importlib.import_module(mod_name).PdfReader
+                break
+            except Exception:
+                continue
+        _PDF_READER_PROBE_DONE = True
+    return _PDF_READER_CLS
+
+
+def _extract_pdf_stdlib_streams(filepath: str) -> str:
+    with open(filepath, "rb") as f:
+        raw_pdf_bytes = f.read()
+    extracted_chunks: List[str] = []
+    for stream_match in _PDF_STREAM_RE.finditer(raw_pdf_bytes):
+        raw_stream = stream_match.group(1)
+        decoded = raw_stream
+        for wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS):
+            try:
+                decoded = zlib.decompress(raw_stream, wbits)
+                break
+            except Exception:
+                continue
+        txt = decoded.decode("latin-1", errors="ignore")
+        for lit in _PDF_TJ_RE.findall(txt):
+            cleaned = _PDF_UNESCAPE_RE.sub(r"\1", lit)
+            if cleaned.strip():
+                extracted_chunks.append(cleaned)
+        for tj_arr in _PDF_TJ_ARR_RE.findall(txt):
+            parts = _PDF_LIT_RE.findall(tj_arr)
+            if parts:
+                extracted_chunks.append("".join(parts))
+    return "\n".join(extracted_chunks)
+
+
 def extract_text_from_pdf(filepath: str) -> str:
     """Extracts text from a PDF via pypdf/pdftotext if available, with stdlib stream fallback."""
-    for mod_name in ("pypdf", "PyPDF2"):
+    reader_cls = _get_pdf_reader_cls()
+    if reader_cls is not None:
         try:
-            mod = __import__(mod_name)
-            reader = mod.PdfReader(filepath)
+            reader = reader_cls(filepath)
             pages = [page.extract_text() or "" for page in reader.pages]
             joined = "\n".join(p for p in pages if p.strip())
             if joined.strip():
@@ -205,30 +297,68 @@ def extract_text_from_pdf(filepath: str) -> str:
     except Exception:
         pass
 
-    # Pure stdlib FlateDecode / PDF literal text string fallback
-    with open(filepath, "rb") as f:
-        data = f.read()
-    extracted_chunks: List[str] = []
-    for stream_match in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", data, re.DOTALL):
-        raw_stream = stream_match.group(1)
-        decoded = raw_stream
-        for wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS):
-            try:
-                decoded = zlib.decompress(raw_stream, wbits)
-                break
-            except Exception:
-                continue
-        txt = decoded.decode("latin-1", errors="ignore")
-        literals = re.findall(r"\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj", txt)
-        for lit in literals:
-            cleaned = re.sub(r"\\([()\\])", r"\1", lit)
-            if cleaned.strip():
-                extracted_chunks.append(cleaned)
-        for tj_arr in re.findall(r"\[(.*?)\]\s*TJ", txt, re.DOTALL):
-            parts = re.findall(r"\(([^()\\]*(?:\\.[^()\\]*)*)\)", tj_arr)
-            if parts:
-                extracted_chunks.append("".join(parts))
-    return "\n".join(extracted_chunks)
+    return _extract_pdf_stdlib_streams(filepath)
+
+
+class _HTMLTextExtractor(HTMLParser):
+    _BLOCK_TAGS = frozenset({"p", "div", "tr", "li", "br", "section", "article", "header", "h1", "h2", "h3", "h4", "h5", "h6"})
+    _CELL_TAGS = frozenset({"td", "th"})
+    _SKIP_TAGS = frozenset({"script", "style"})
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._chunks: List[str] = []
+        self._skip_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: Any) -> None:
+        t = tag.lower()
+        if t in self._SKIP_TAGS:
+            self._skip_depth += 1
+        elif self._skip_depth == 0:
+            if t in self._BLOCK_TAGS:
+                self._chunks.append("\n")
+            elif t in self._CELL_TAGS:
+                self._chunks.append(" | ")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in self._SKIP_TAGS and self._skip_depth > 0:
+            self._skip_depth -= 1
+        elif self._skip_depth == 0:
+            if t in self._BLOCK_TAGS:
+                self._chunks.append("\n")
+            elif t in self._CELL_TAGS:
+                self._chunks.append(" | ")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0:
+            self._chunks.append(data)
+
+    def get_text(self) -> str:
+        return re.sub(r"\n{3,}", "\n\n", "".join(self._chunks)).strip()
+
+
+def _html_to_text(raw: str) -> str:
+    parser = _HTMLTextExtractor()
+    parser.feed(raw)
+    parser.close()
+    return parser.get_text()
+
+
+def _delimited_to_markdown(raw: str, delimiter: str) -> str:
+    rows = list(csv.reader(io.StringIO(raw), delimiter=delimiter))
+    if not rows:
+        return raw
+    md_lines: List[str] = []
+    for idx, row in enumerate(rows):
+        safe_cells = [
+            c.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("|", "\\|").strip()
+            for c in row
+        ]
+        md_lines.append("| " + " | ".join(safe_cells) + " |")
+        if idx == 0:
+            md_lines.append("|" + "|".join(["---"] * len(safe_cells)) + "|")
+    return "\n".join(md_lines)
 
 
 def extract_text_from_file(filepath: str) -> str:
@@ -243,30 +373,16 @@ def extract_text_from_file(filepath: str) -> str:
         raw = f.read()
 
     if ext in (".html", ".htm"):
-        no_script = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", raw, flags=re.DOTALL | re.IGNORECASE)
-        block_breaks = re.sub(r"</?(p|div|tr|li|h[1-6]|br|section|article|header)[^>]*>", "\n", no_script, flags=re.IGNORECASE)
-        cell_pipes = re.sub(r"</?(td|th)[^>]*>", " | ", block_breaks, flags=re.IGNORECASE)
-        stripped = html.unescape(re.sub(r"<[^>]+>", "", cell_pipes))
-        return re.sub(r"\n{3,}", "\n\n", stripped).strip()
+        return _html_to_text(raw)
 
     if ext in (".csv", ".tsv"):
-        delim = "\t" if ext == ".tsv" else ","
-        reader = csv.reader(io.StringIO(raw), delimiter=delim)
-        rows = list(reader)
-        if not rows:
-            return raw
-        md_lines = []
-        for idx, row in enumerate(rows):
-            safe_cells = [
-                c.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("|", "\\|").strip()
-                for c in row
-            ]
-            md_lines.append("| " + " | ".join(safe_cells) + " |")
-            if idx == 0:
-                md_lines.append("|" + "|".join(["---"] * len(safe_cells)) + "|")
-        return "\n".join(md_lines)
+        return _delimited_to_markdown(raw, "\t" if ext == ".tsv" else ",")
 
     return raw
+
+
+def _role_pair(role_key: str) -> Tuple[str, str]:
+    return (role_key, ROLE_LABELS[role_key])
 
 
 def classify_document(filename: str, content: str) -> Tuple[str, str]:
@@ -275,46 +391,49 @@ def classify_document(filename: str, content: str) -> Tuple[str, str]:
     head = content[:3000].lower()
 
     if fname.endswith(".json"):
-        return ("structured_bundle", "Structured Audit JSON")
+        return _role_pair("structured_bundle")
     if "debrief" in fname or "post-award debriefing" in head or "far 15.506" in head:
-        return ("debriefing", "Post-Award Debriefing & Q&A")
+        return _role_pair("debriefing")
     if "ssdd" in fname or "source selection decision" in head:
-        return ("ssdd", "Source Selection Decision (SSDD)")
+        return _role_pair("ssdd")
     if any(k in fname for k in ("tet", "technical_evaluation", "consensus", "scorecard")) or (
         "technical evaluation team" in head or "consensus evaluation report" in head
     ):
-        return ("tet_report", "TET Consensus Evaluation Report")
+        return _role_pair("tet_report")
     if any(k in fname for k in ("rfp", "solicitation", "section_l", "section_m", "amendment")) or (
         "# section l" in head or "section l &" in head or "instructions to offerors" in head
     ):
-        return ("solicitation", "Solicitation / RFP (Sections L & M)")
+        return _role_pair("solicitation")
     if any(k in fname for k in ("discussion", "eval_notice", "en_", "fpr")) or (
         "evaluation notice" in head or "far 15.306" in head
     ):
-        return ("discussions", "Discussions & Evaluation Notices")
+        return _role_pair("discussions")
     if "oci" in fname or "conflict of interest" in head or "far 9.5" in head:
-        return ("oci", "OCI Disclosure / Mitigation Record")
+        return _role_pair("oci")
     if "realism" in fname or "cost_eval" in fname or "price realism" in head or "far 15.404-1(d)" in head:
-        return ("cost_realism", "Cost / Price Realism Evaluation")
+        return _role_pair("cost_realism")
     if "proposal" in fname or "offeror:" in head or "submitted price" in head or "volume i" in head:
         if any(k in fname for k in ("awardee", "winner")) or "non-incumbent awardee" in head or "role: awardee" in head or "**role**: awardee" in head:
-            return ("awardee_proposal", "Awardee Proposal Submission")
+            return _role_pair("awardee_proposal")
         if any(k in fname for k in ("protester", "incumbent")) or "incumbent prime" in head or "protester" in head:
-            return ("protester_proposal", "Protester Proposal Submission")
-        return ("offeror_proposal", "Offeror Proposal Submission")
+            return _role_pair("protester_proposal")
+        return _role_pair("offeror_proposal")
 
-    return ("supplemental", "Supplemental Procurement Record")
+    return _role_pair("supplemental")
 
 
 def find_line_citation(documents: Dict[str, str], pattern: str, preferred_files: Optional[List[str]] = None) -> str:
     """Finds `filename:L<line>` for a regex or literal substring across corpus documents."""
-    search_order = list(preferred_files or []) + [f for f in documents if f not in (preferred_files or [])]
+    preferred = list(preferred_files or ())
+    preferred_set = set(preferred)
+    search_order = preferred + [f for f in documents if f not in preferred_set]
+    rx = re.compile(pattern, re.IGNORECASE)
     for fname in search_order:
         text = documents.get(fname, "")
-        if not text:
+        if not text or not rx.search(text):
             continue
-        for idx, line in enumerate(text.splitlines(), start=1):
-            if re.search(pattern, line, re.IGNORECASE):
+        for idx, line in enumerate(io.StringIO(text), start=1):
+            if rx.search(line.rstrip("\r\n")):
                 return f"{fname}:L{idx}"
     return search_order[0] if search_order else "corpus:L1"
 
@@ -334,45 +453,43 @@ def discover_corpus_files(
         seen_abs.add(abs_p)
         raw_candidates.append((display_name.replace("\\", "/"), full_path))
 
+    def _collect_path(path: str, missing_msg: str, ext_msg: str) -> None:
+        try:
+            st = os.stat(path)
+        except OSError as exc:
+            raise FileNotFoundError(missing_msg) from exc
+        if stat.S_ISREG(st.st_mode):
+            if not path.lower().endswith(SUPPORTED_EXTENSIONS):
+                raise ValueError(ext_msg)
+            _add(os.path.basename(path), path)
+        elif stat.S_ISDIR(st.st_mode):
+            for root, dirnames, files in os.walk(path):
+                dirnames.sort()
+                for filename in sorted(files):
+                    if filename.lower().endswith(SUPPORTED_EXTENSIONS):
+                        full = os.path.join(root, filename)
+                        _add(os.path.relpath(full, path), full)
+
     if data_dir is not None:
         if not str(data_dir).strip():
             raise ValueError("data_dir must be a non-empty path.")
-        if not os.path.exists(data_dir):
-            raise FileNotFoundError(f"Data directory '{data_dir}' not found.")
-        if os.path.isfile(data_dir):
-            if not data_dir.lower().endswith(SUPPORTED_EXTENSIONS):
-                raise ValueError(f"Unsupported file extension: {data_dir!r}")
-            _add(os.path.basename(data_dir), data_dir)
-        else:
-            for root, dirnames, files in os.walk(data_dir):
-                dirnames.sort()
-                for filename in sorted(files):
-                    if filename.lower().endswith(SUPPORTED_EXTENSIONS):
-                        full = os.path.join(root, filename)
-                        rel = os.path.relpath(full, data_dir)
-                        _add(rel, full)
+        _collect_path(
+            data_dir,
+            f"Data directory '{data_dir}' not found.",
+            f"Unsupported file extension: {data_dir!r}",
+        )
 
     for fpath in file_paths or []:
-        if not fpath or not str(fpath).strip() or not os.path.exists(fpath):
+        if not fpath or not str(fpath).strip():
             raise FileNotFoundError(f"Explicit --files path not found: {fpath!r}")
-        if os.path.isfile(fpath):
-            if not fpath.lower().endswith(SUPPORTED_EXTENSIONS):
-                raise ValueError(f"Unsupported file extension in --files: {fpath!r}")
-            _add(os.path.basename(fpath), fpath)
-        elif os.path.isdir(fpath):
-            for root, dirnames, files in os.walk(fpath):
-                dirnames.sort()
-                for filename in sorted(files):
-                    if filename.lower().endswith(SUPPORTED_EXTENSIONS):
-                        full = os.path.join(root, filename)
-                        rel = os.path.relpath(full, fpath)
-                        _add(rel, full)
+        _collect_path(
+            fpath,
+            f"Explicit --files path not found: {fpath!r}",
+            f"Unsupported file extension in --files: {fpath!r}",
+        )
 
     # Disambiguate colliding display names (e.g., --files sub1/rfp.md sub2/rfp.md)
-    name_counts: Dict[str, int] = {}
-    for name, _ in raw_candidates:
-        name_counts[name] = name_counts.get(name, 0) + 1
-
+    name_counts = Counter(name for name, _ in raw_candidates)
     colliding_paths = [os.path.abspath(fp) for name, fp in raw_candidates if name_counts[name] > 1]
     common_root = ""
     if len(colliding_paths) > 1:
@@ -404,6 +521,21 @@ def discover_corpus_files(
     return resolved
 
 
+def load_corpus_documents(
+    data_dir: Optional[str] = None,
+    file_paths: Optional[List[str]] = None,
+) -> Dict[str, str]:
+    """Loads supported corpus documents from disk, omitting READMEs when substantive docs exist."""
+    candidates = discover_corpus_files(data_dir, file_paths)
+    has_non_readme = any(not os.path.basename(name).lower().startswith("readme") for name, _ in candidates)
+    docs: Dict[str, str] = {}
+    for display_name, full_path in candidates:
+        if has_non_readme and os.path.basename(display_name).lower().startswith("readme"):
+            continue
+        docs[display_name] = extract_text_from_file(full_path)
+    return docs
+
+
 class ProcurementCorpusIndexer:
     """Dynamic parser and structured matrix extractor for federal bid protest corpora."""
 
@@ -427,21 +559,12 @@ class ProcurementCorpusIndexer:
 
     def load_documents(self) -> Dict[str, str]:
         """Loads all supported documents from directory and/or explicit file paths."""
-        candidates = discover_corpus_files(self.data_dir, self.file_paths)
-        non_readme_count = sum(1 for name, _ in candidates if not os.path.basename(name).lower().startswith("readme"))
-
-        for display_name, full_path in candidates:
-            base_lower = os.path.basename(display_name).lower()
-            if base_lower.startswith("readme") and non_readme_count > 0:
-                continue
-            text = extract_text_from_file(full_path)
-
+        loaded = load_corpus_documents(self.data_dir, self.file_paths)
+        for display_name, text in loaded.items():
             if display_name.lower().endswith(".json"):
                 self._ingest_json_override(display_name, text)
-
             self.documents[display_name] = text
             self.doc_roles[display_name] = classify_document(display_name, text)
-
         return self.documents
 
     def load_from_memory(
@@ -454,8 +577,9 @@ class ProcurementCorpusIndexer:
         self.doc_roles = {}
         self.structured_overrides = {}
         roles_in = role_overrides or {}
+        has_non_readme = any(not os.path.basename(name).lower().startswith("readme") for name in docs_map)
         for name, text in docs_map.items():
-            if os.path.basename(name).lower().startswith("readme") and len(docs_map) > 1:
+            if has_non_readme and os.path.basename(name).lower().startswith("readme"):
                 continue
             if name.lower().endswith(".json"):
                 self._ingest_json_override(name, text)
@@ -481,34 +605,37 @@ class ProcurementCorpusIndexer:
         i = 0
         while i < len(lines):
             line = lines[i].strip()
-            if line.startswith("|") and line.endswith("|") and i + 1 < len(lines):
-                sep = lines[i + 1].strip()
-                if re.match(r"^\|[\s:\-\|]+\|$", sep):
-                    headers = [
-                        re.sub(r"\*+", "", c).strip()
-                        for c in line.strip("|").split("|")
-                    ]
-                    rows: List[Dict[str, str]] = []
-                    i += 2
-                    while i < len(lines):
-                        rline = lines[i].strip()
-                        if not (rline.startswith("|") and rline.endswith("|")):
-                            break
-                        vals = [
-                            re.sub(r"\*+", "", c).strip()
-                            for c in rline.strip("|").split("|")
-                        ]
-                        row_dict = {
-                            headers[col_i]: (vals[col_i] if col_i < len(vals) else "")
-                            for col_i in range(len(headers))
-                        }
-                        rows.append(row_dict)
-                        i += 1
-                    if rows:
-                        tables.append(rows)
-                    continue
-            i += 1
+            if not (line.startswith("|") and line.endswith("|")) or i + 1 >= len(lines):
+                i += 1
+                continue
+            if not _TABLE_SEP_RE.match(lines[i + 1].strip()):
+                i += 1
+                continue
+
+            headers = [c.replace("*", "").strip() for c in line.strip("|").split("|")]
+            rows: List[Dict[str, str]] = []
+            i += 2
+            while i < len(lines):
+                rline = lines[i].strip()
+                if not (rline.startswith("|") and rline.endswith("|")):
+                    break
+                vals = [c.replace("*", "").strip() for c in rline.strip("|").split("|")]
+                rows.append({
+                    headers[col_i]: (vals[col_i] if col_i < len(vals) else "")
+                    for col_i in range(len(headers))
+                })
+                i += 1
+            if rows:
+                tables.append(rows)
         return tables
+
+    @staticmethod
+    def _count_lines(content: str) -> int:
+        if not content:
+            return 0
+        if "\r" not in content:
+            return content.count("\n") + (0 if content.endswith("\n") else 1)
+        return sum(1 for _ in io.StringIO(content))
 
     def extract_evaluation_matrix(self) -> Dict[str, Any]:
         """Dynamically parses solicitation baseline, offeror evaluations, metrics, and dates."""
@@ -518,26 +645,21 @@ class ProcurementCorpusIndexer:
         all_text = "\n\n".join(self.documents.values())
         rfp_docs = self._docs_by_role("solicitation")
         rfp_text = "\n\n".join(c for _, c in rfp_docs) or all_text
-        tet_docs = self._docs_by_role("tet_report")
-        tet_text = "\n\n".join(c for _, c in tet_docs)
-        ssdd_docs = self._docs_by_role("ssdd")
-        ssdd_text = "\n\n".join(c for _, c in ssdd_docs)
-        debrief_docs = self._docs_by_role("debriefing")
-        debrief_text = "\n\n".join(c for _, c in debrief_docs)
+        tet_text = "\n\n".join(c for _, c in self._docs_by_role("tet_report"))
+        ssdd_text = "\n\n".join(c for _, c in self._docs_by_role("ssdd"))
+        debrief_text = "\n\n".join(c for _, c in self._docs_by_role("debriefing"))
 
-        # 1. Solicitation Metadata
-        sol_match = re.search(
-            r"(?:SOLICITATION(?:\s+NO\.)?|RFP(?:\s+NO\.)?)\s*[:#\-]?\s*`?((?=[A-Z0-9\-_]*\d)[A-Z0-9][A-Z0-9\-_]{5,})`?",
-            rfp_text + "\n" + all_text,
-            re.IGNORECASE,
-        )
+        sol_pat = r"(?:SOLICITATION(?:\s+NO\.)?|RFP(?:\s+NO\.)?)\s*[:#\-]?\s*`?((?=[A-Z0-9\-_]*\d)[A-Z0-9][A-Z0-9\-_]{5,})`?"
+        sol_match = re.search(sol_pat, rfp_text, re.IGNORECASE)
+        if not sol_match and rfp_text is not all_text:
+            sol_match = re.search(sol_pat, all_text, re.IGNORECASE)
         solicitation_id = sol_match.group(1).strip() if sol_match else "SOL-UNSPECIFIED"
 
         title_match = (
             re.search(r"(?:##\s*Title|\*\*Program\*\*|\*\*Procurement\*\*|Program Title)\s*:\s*([^\n\r]+)", all_text, re.IGNORECASE)
             or re.search(r"Title:\s*([^\n\r]+)", rfp_text, re.IGNORECASE)
         )
-        program_title = re.sub(r"\*+", "", title_match.group(1)).strip() if title_match else "Federal Procurement Audit Corpus"
+        program_title = title_match.group(1).replace("*", "").strip() if title_match else "Federal Procurement Audit Corpus"
 
         agency_match = re.search(
             r"\*?\*?(?:Issuing Agency|Contracting Agency|Agency)\*?\*?\s*:\s*([^\n\r]+)",
@@ -545,16 +667,16 @@ class ProcurementCorpusIndexer:
             re.IGNORECASE,
         )
         issuing_agency = (
-            re.sub(r"\*+", "", agency_match.group(1)).strip()
+            agency_match.group(1).replace("*", "").strip()
             if agency_match
             else "Federal Contracting Agency"
         )
 
         ctype_match = re.search(r"\*?\*?Contract Type\*?\*?\s*:\s*([^\n\r]+)", rfp_text, re.IGNORECASE)
         if ctype_match:
-            raw_ct = re.sub(r"\*+", "", ctype_match.group(1)).strip()
+            raw_ct = ctype_match.group(1).replace("*", "").strip()
             contract_type = "Firm-Fixed-Price" if "firm-fixed-price" in raw_ct.lower() else raw_ct
-        elif "cost-plus" in all_text.lower() or "cpff" in all_text.lower():
+        elif re.search(r"cost-plus|cpff", all_text, re.IGNORECASE):
             contract_type = "Cost-Plus-Fixed-Fee (CPFF)"
         else:
             contract_type = "Firm-Fixed-Price"
@@ -575,19 +697,11 @@ class ProcurementCorpusIndexer:
         else:
             non_price_vs_price = "Best Value Tradeoff per Section M hierarchy"
 
-        # 2. Extract Evaluation Factors & Mandatory Minimums
-        factors = self._extract_factors(rfp_text, all_text)
-
-        # 3. Extract Offerors (Protester & Awardee)
+        factors = self._extract_factors(rfp_text)
         offerors = self._extract_offerors(all_text, tet_text, ssdd_text, debrief_text)
-
-        # 4. Extract Timeline & Debriefing Dates
         timeline = self._extract_dates(rfp_text, tet_text, ssdd_text, debrief_text, all_text)
+        compliance_rows = self._build_compliance_rows(factors, offerors, rfp_text, tet_text)
 
-        # 5. Build Quantitative Compliance Matrix Rows
-        compliance_rows = self._build_compliance_rows(factors, offerors, rfp_text, tet_text, ssdd_text)
-
-        # 6. Build Document Manifest for Provenance Viewer
         documents_manifest = []
         for fname, content in self.documents.items():
             role_key, role_label = self.doc_roles.get(fname, ("supplemental", "Procurement Record"))
@@ -595,8 +709,8 @@ class ProcurementCorpusIndexer:
                 "filename": fname,
                 "role": role_key,
                 "role_label": role_label,
-                "bytes": len(content.encode("utf-8")),
-                "lines": len(content.splitlines()),
+                "bytes": len(content) if content.isascii() else len(content.encode("utf-8")),
+                "lines": self._count_lines(content),
                 "excerpt": re.sub(r"\s+", " ", content[:240]).strip(),
                 "content": content,
             })
@@ -628,21 +742,22 @@ class ProcurementCorpusIndexer:
         self.metadata = extracted
         return extracted
 
-    def _extract_factors(self, rfp_text: str, all_text: str) -> List[Dict[str, Any]]:
+    def _extract_factors(self, rfp_text: str) -> List[Dict[str, Any]]:
         factors_map: Dict[str, Dict[str, Any]] = {}
         for m in re.finditer(
-            r"(Factor\s+\d+)\s*[:\u2013\-]\s*([^\n\r*()]+)",
-            rfp_text or all_text,
+            r"Factor\s+(\d+)\s*[:\u2013\-]\s*([^\n\r*()]+)",
+            rfp_text,
             re.IGNORECASE,
         ):
-            fid = f"Factor {re.search(r'\d+', m.group(1)).group(0)}"
-            fname = re.sub(r"\*+", "", m.group(2)).strip(" \u2013-:")
+            fnum = int(m.group(1))
+            fid = f"Factor {fnum}"
+            fname = m.group(2).replace("*", "").strip(" \u2013-:")
             if fid not in factors_map and len(fname) > 2:
                 factors_map[fid] = {
                     "id": fid,
                     "name": fname,
                     "relative_importance": "Evaluated Factor",
-                    "weight_rank": int(re.search(r"\d+", fid).group(0)),
+                    "weight_rank": fnum,
                 }
 
         if not factors_map:
@@ -684,7 +799,7 @@ class ProcurementCorpusIndexer:
                 if "fedramp high" in low_rfp:
                     mandatories.append("FedRAMP High")
                 for generic_m in re.finditer(r"[-*]\s*\*?\*?Mandatory[^:\n]*\*?\*?:\s*([^\n]+)", rfp_text, re.IGNORECASE):
-                    clause = re.sub(r"\*+", "", generic_m.group(1)).strip()
+                    clause = generic_m.group(1).replace("*", "").strip()
                     if clause not in mandatories and not sla_m:
                         mandatories.append(clause[:110])
                 if mandatories:
@@ -699,15 +814,15 @@ class ProcurementCorpusIndexer:
                 for pm in pos_matches:
                     role_title = pm.group(1).strip()
                     yrs = pm.group(2).strip()
-                    tail = re.sub(r"\*+", "", pm.group(3))
+                    tail = pm.group(3).replace("*", "").lower()
                     certs = []
-                    if "professional" in tail.lower() or "architect" in tail.lower():
+                    if "professional" in tail or "architect" in tail:
                         certs.append("Cloud Architect Professional")
-                    if "cissp" in tail.lower() and "cism" in tail.lower():
+                    if "cissp" in tail and "cism" in tail:
                         certs.append("CISSP/CISM")
-                    elif "cissp" in tail.lower():
+                    elif "cissp" in tail:
                         certs.append("CISSP")
-                    if "ts/sci" in tail.lower() or "top secret" in tail.lower():
+                    if "ts/sci" in tail or "top secret" in tail:
                         certs.append("TS/SCI")
                     cert_suffix = f", {' & '.join(certs)}" if certs else ""
                     mandatories.append(f"{role_title}: Minimum {yrs} years experience{cert_suffix}")
@@ -748,9 +863,7 @@ class ProcurementCorpusIndexer:
 
         # Extract Protester & Awardee Names
         protester_name = self._find_party_name(
-            p_text,
-            debrief_text,
-            all_text,
+            (p_text, debrief_text, all_text),
             patterns=[
                 r"\*\*Offeror\*\*\s*:\s*([^\n(\r|]+)",
                 r"\*\*TO\*\*\s*:\s*([^\n\r]+)",
@@ -759,9 +872,7 @@ class ProcurementCorpusIndexer:
             default="Protester Offeror",
         )
         awardee_name = self._find_party_name(
-            a_text,
-            ssdd_text + "\n" + debrief_text,
-            all_text,
+            (a_text, ssdd_text, debrief_text, all_text),
             patterns=[
                 r"\*\*Offeror\*\*\s*:\s*([^\n(\r|]+)",
                 r"select\s+\*\*([A-Z][A-Za-z0-9\s,&.\-]+?)\*\*\s+for\s+award",
@@ -773,75 +884,62 @@ class ProcurementCorpusIndexer:
         )
 
         # Extract CAGE / DUNS
-        p_cage = self._regex_group(p_text, r"CAGE:\s*([A-Z0-9]{5})", "")
-        a_cage = self._regex_group(a_text, r"CAGE:\s*([A-Z0-9]{5})", "")
-        p_duns = self._regex_group(p_text, r"(?:DUNS|UEI):\s*([A-Z0-9\-]{8,14})", "")
-        a_duns = self._regex_group(a_text, r"(?:DUNS|UEI):\s*([A-Z0-9\-]{8,14})", "")
+        p_cage = self._regex_group(p_text, r"CAGE:\s*([A-Z0-9]{5})")
+        a_cage = self._regex_group(a_text, r"CAGE:\s*([A-Z0-9]{5})")
+        p_duns = self._regex_group(p_text, r"(?:DUNS|UEI):\s*([A-Z0-9\-]{8,14})")
+        a_duns = self._regex_group(a_text, r"(?:DUNS|UEI):\s*([A-Z0-9\-]{8,14})")
 
         # Parse rating & price tables from TET or SSDD
         p_ratings: Dict[str, str] = {}
         a_ratings: Dict[str, str] = {}
         p_price: Optional[float] = parse_dollar_amount(
-            self._regex_group(p_text, r"(?:Submitted|Evaluated|Total)\s+Price[^:\n]*:\s*([^\n]+)", "")
+            self._regex_group(p_text, r"(?:Submitted|Evaluated|Total)\s+Price[^:\n]*:\s*([^\n]+)")
         )
         a_price: Optional[float] = parse_dollar_amount(
-            self._regex_group(a_text, r"(?:Submitted|Evaluated|Total)\s+Price[^:\n]*:\s*([^\n]+)", "")
+            self._regex_group(a_text, r"(?:Submitted|Evaluated|Total)\s+Price[^:\n]*:\s*([^\n]+)")
         )
 
-        for tbl in self._parse_markdown_tables(tet_text + "\n" + ssdd_text):
-            for row in tbl:
-                offeror_cell = next((v for k, v in row.items() if "offeror" in k.lower() or "company" in k.lower() or "vendor" in k.lower()), "")
-                if not offeror_cell:
-                    continue
-                is_prot = self._same_entity(offeror_cell, protester_name)
-                is_awd = self._same_entity(offeror_cell, awardee_name)
-                if not is_prot and not is_awd:
-                    continue
-                target_ratings = p_ratings if is_prot else a_ratings
-                for col_k, col_v in row.items():
-                    fm = re.search(r"Factor\s*(\d+)", col_k, re.IGNORECASE)
-                    if fm and "price" not in col_k.lower() and "cost" not in col_k.lower():
-                        fid = f"Factor {fm.group(1)}"
-                        if fid not in target_ratings and col_v:
-                            # Normalize "Very Good (Satisfactory Confidence)" -> "Satisfactory Confidence (Very Good)" if needed
-                            if "very good (satisfactory confidence)" in col_v.lower():
-                                target_ratings[fid] = "Satisfactory Confidence (Very Good)"
-                            else:
-                                target_ratings[fid] = col_v
-                    if "price" in col_k.lower() or "cost" in col_k.lower():
-                        parsed_p = parse_dollar_amount(col_v)
-                        if parsed_p:
-                            if is_prot and p_price is None:
-                                p_price = parsed_p
-                            elif is_awd and a_price is None:
-                                a_price = parsed_p
+        p_price, a_price = self._extract_table_ratings_and_prices(
+            (tet_text, ssdd_text),
+            protester_name,
+            awardee_name,
+            p_ratings,
+            a_ratings,
+            p_price,
+            a_price,
+        )
 
-        # Fallback rating extraction from Debriefing prose
+        # Fallback rating extraction from Debriefing / TET prose
         if not p_ratings or not a_ratings:
-            self._extract_ratings_from_prose(debrief_text + "\n" + tet_text, protester_name, awardee_name, p_ratings, a_ratings)
+            for prose in (debrief_text, tet_text):
+                if prose:
+                    self._extract_ratings_from_prose(prose, protester_name, awardee_name, p_ratings, a_ratings)
 
         if a_price is None:
-            m_awd_p = re.search(r"amount\s+of\s+(\$[0-9,]+(?:\.[0-9]+)?)", ssdd_text + "\n" + debrief_text, re.IGNORECASE)
-            if m_awd_p:
-                a_price = parse_dollar_amount(m_awd_p.group(1))
+            for src in (ssdd_text, debrief_text):
+                m_awd_p = re.search(r"amount\s+of\s+(\$[0-9,]+(?:\.[0-9]+)?)", src, re.IGNORECASE)
+                if m_awd_p:
+                    a_price = parse_dollar_amount(m_awd_p.group(1))
+                    break
         if p_price is None:
             m_prot_p = re.search(r"Evaluated\s+Price[^:\n]*:\s*(\$[0-9,]+(?:\.[0-9]+)?)", debrief_text, re.IGNORECASE)
             if m_prot_p:
                 p_price = parse_dollar_amount(m_prot_p.group(1))
 
-        p_strengths, p_weaknesses = self._extract_offeror_findings(tet_text, p_text, protester_name, is_awardee=False)
-        a_strengths, a_weaknesses = self._extract_offeror_findings(tet_text, a_text, awardee_name, is_awardee=True)
+        p_strengths, p_weaknesses = self._extract_offeror_findings(tet_text, protester_name)
+        a_strengths, a_weaknesses = self._extract_offeror_findings(tet_text, awardee_name)
 
-        p_metrics = self._extract_offeror_metrics(p_text, tet_text, protester_name)
-        a_metrics = self._extract_offeror_metrics(a_text, tet_text, awardee_name)
+        p_metrics = self._extract_offeror_metrics(p_text, tet_text)
+        a_metrics = self._extract_offeror_metrics(a_text, tet_text)
+        is_incumbent = bool(re.search(r"incumbent", p_text, re.IGNORECASE) or re.search(r"incumbent", tet_text, re.IGNORECASE))
 
         return {
             "protester": {
                 "name": protester_name,
-                "short_name": protester_name.split()[0].rstrip(","),
+                "short_name": derive_short_name(protester_name),
                 "cage": p_cage,
                 "duns": p_duns,
-                "role": "Incumbent" if "incumbent" in (p_text + tet_text).lower() else "Protester",
+                "role": "Incumbent" if is_incumbent else "Protester",
                 "evaluated_price": p_price or 0.0,
                 "factor_ratings": p_ratings,
                 "strengths": p_strengths,
@@ -850,7 +948,7 @@ class ProcurementCorpusIndexer:
             },
             "awardee": {
                 "name": awardee_name,
-                "short_name": awardee_name.split()[0].rstrip(","),
+                "short_name": derive_short_name(awardee_name),
                 "cage": a_cage,
                 "duns": a_duns,
                 "role": "Awardee",
@@ -862,14 +960,75 @@ class ProcurementCorpusIndexer:
             },
         }
 
-    def _find_party_name(self, primary: str, secondary: str, fallback: str, patterns: List[str], default: str) -> str:
-        for source in (primary, secondary, fallback):
+    def _extract_table_ratings_and_prices(
+        self,
+        sources: Tuple[str, ...],
+        protester_name: str,
+        awardee_name: str,
+        p_ratings: Dict[str, str],
+        a_ratings: Dict[str, str],
+        p_price: Optional[float],
+        a_price: Optional[float],
+    ) -> Tuple[Optional[float], Optional[float]]:
+        for src in sources:
+            if not src:
+                continue
+            for tbl in self._parse_markdown_tables(src):
+                if not tbl:
+                    continue
+                headers = list(tbl[0].keys())
+                offeror_cols = [k for k in headers if any(t in k.lower() for t in ("offeror", "company", "vendor"))]
+                if not offeror_cols:
+                    continue
+                factor_cols: List[Tuple[str, str]] = []
+                price_cols: List[str] = []
+                for col_k in headers:
+                    col_low = col_k.lower()
+                    is_price_col = "price" in col_low or "cost" in col_low
+                    if is_price_col:
+                        price_cols.append(col_k)
+                    else:
+                        fm = _FACTOR_NUM_RE.search(col_k)
+                        if fm:
+                            factor_cols.append((col_k, f"Factor {fm.group(1)}"))
+
+                for row in tbl:
+                    offeror_cell = next((row[k] for k in offeror_cols if row.get(k)), "")
+                    if not offeror_cell:
+                        continue
+                    is_prot = self._same_entity(offeror_cell, protester_name)
+                    is_awd = self._same_entity(offeror_cell, awardee_name)
+                    if not is_prot and not is_awd:
+                        continue
+
+                    target_ratings = p_ratings if is_prot else a_ratings
+                    for col_k, fid in factor_cols:
+                        col_v = row.get(col_k, "")
+                        if not col_v or fid in target_ratings:
+                            continue
+                        if "very good (satisfactory confidence)" in col_v.lower():
+                            target_ratings[fid] = "Satisfactory Confidence (Very Good)"
+                        else:
+                            target_ratings[fid] = col_v
+
+                    for col_k in price_cols:
+                        parsed_p = parse_dollar_amount(row.get(col_k, ""))
+                        if not parsed_p:
+                            continue
+                        if is_prot and p_price is None:
+                            p_price = parsed_p
+                        elif is_awd and a_price is None:
+                            a_price = parsed_p
+        return p_price, a_price
+
+    def _find_party_name(self, sources: Tuple[str, ...], patterns: List[str], default: str) -> str:
+        for source in sources:
             if not source:
                 continue
             for pat in patterns:
                 m = re.search(pat, source, re.IGNORECASE)
                 if m:
-                    candidate = re.sub(r"\*+", "", m.group(1)).strip().rstrip("|")
+                    candidate = m.group(1).replace("*", "").strip().rstrip("|")
                     candidate = re.sub(r"\s*\((?:CAGE|Incumbent|Awardee|Protester).*$", "", candidate, flags=re.IGNORECASE).strip()
                     if 2 < len(candidate) < 80:
                         return candidate
@@ -879,36 +1038,38 @@ class ProcurementCorpusIndexer:
     def _same_entity(a: str, b: str) -> bool:
         if not a or not b:
             return False
-        ta = a.lower().split()[0].strip(",.*")
-        tb = b.lower().split()[0].strip(",.*")
-        return bool(ta and tb and (ta == tb or ta in b.lower() or tb in a.lower()))
+        a_low = a.lower()
+        b_low = b.lower()
+        ta = a_low.split()[0].strip(",.*")
+        tb = b_low.split()[0].strip(",.*")
+        return bool(ta and tb and (ta == tb or ta in b_low or tb in a_low))
 
     @staticmethod
-    def _regex_group(text: str, pattern: str, default: str = "") -> str:
+    def _regex_group(text: str, pattern: str) -> str:
         if not text:
-            return default
+            return ""
         m = re.search(pattern, text, re.IGNORECASE)
-        return m.group(1).strip() if m else default
+        return m.group(1).strip() if m else ""
 
     def _extract_ratings_from_prose(
         self, text: str, p_name: str, a_name: str, p_ratings: Dict[str, str], a_ratings: Dict[str, str]
     ) -> None:
-        p_short = p_name.split()[0]
-        a_short = a_name.split()[0]
+        p_short = p_name.split()[0].lower()
+        a_short = a_name.split()[0].lower()
         for line in text.splitlines():
-            clean_l = re.sub(r"\*+", "", line)
+            clean_l = line.replace("*", "")
             fm = re.search(r"Factor\s*(\d+)\)?\s*[:\u2013\-]\s*(?:Rating:\s*)?([A-Za-z\s()]+)", clean_l, re.IGNORECASE)
-            if fm:
-                fid = f"Factor {fm.group(1)}"
-                val = fm.group(2).split("(")[0].strip() if "Evaluated Price" in fm.group(2) else fm.group(2).strip()
-                if p_short.lower() in clean_l.lower() and fid not in p_ratings:
-                    p_ratings[fid] = val
-                elif a_short.lower() in clean_l.lower() and fid not in a_ratings:
-                    a_ratings[fid] = val
+            if not fm:
+                continue
+            fid = f"Factor {fm.group(1)}"
+            val = fm.group(2).split("(")[0].strip() if "Evaluated Price" in fm.group(2) else fm.group(2).strip()
+            clean_low = clean_l.lower()
+            if p_short in clean_low and fid not in p_ratings:
+                p_ratings[fid] = val
+            elif a_short in clean_low and fid not in a_ratings:
+                a_ratings[fid] = val
 
-    def _extract_offeror_findings(
-        self, tet_text: str, prop_text: str, party_name: str, is_awardee: bool
-    ) -> Tuple[List[str], List[str]]:
+    def _extract_offeror_findings(self, tet_text: str, party_name: str) -> Tuple[List[str], List[str]]:
         strengths: List[str] = []
         weaknesses: List[str] = []
         short = party_name.split()[0]
@@ -921,11 +1082,11 @@ class ProcurementCorpusIndexer:
         scope = section_match.group(1) if section_match else tet_text
         current_factor = "Factor 1"
         for line in scope.splitlines():
-            fh = re.search(r"###\s*(Factor\s*\d+)", line, re.IGNORECASE)
+            fh = re.search(r"###\s*Factor\s*(\d+)", line, re.IGNORECASE)
             if fh:
-                current_factor = f"Factor {re.search(r'\d+', fh.group(1)).group(0)}"
+                current_factor = f"Factor {fh.group(1)}"
                 continue
-            cl = re.sub(r"\*+", "", line).strip()
+            cl = line.replace("*", "").strip()
             if re.match(r"^[-*]\s*Strength", cl, re.IGNORECASE):
                 body = re.sub(r"^[-*]\s*Strength\s*\d*\s*:\s*", "", cl, flags=re.IGNORECASE)
                 strengths.append(f"{current_factor}: {body}")
@@ -935,7 +1096,7 @@ class ProcurementCorpusIndexer:
 
         return strengths, weaknesses
 
-    def _extract_offeror_metrics(self, prop_text: str, tet_text: str, party_name: str) -> Dict[str, Any]:
+    def _extract_offeror_metrics(self, prop_text: str, tet_text: str) -> Dict[str, Any]:
         combined = prop_text or tet_text
         sla_m = re.search(r"(\d{2}\.\d{2,3}%)\s*(?:\([^)]*\))?\s*(?:monthly\s+)?(?:uptime|SLA|availability)", combined, re.IGNORECASE) or re.search(
             r"(?:uptime(?:\s+SLA)?|availability(?:\s+SLA)?)\s+of\s+\*?\*?(\d{2}\.\d{2,3}%)", combined, re.IGNORECASE
@@ -943,26 +1104,20 @@ class ProcurementCorpusIndexer:
         rto_m = re.search(r"RTO\s+(?:is\s+verified\s+at|of|under|<|:)?\s*(\d+(?:\.\d+)?)\s*minutes?", combined, re.IGNORECASE)
         rpo_m = re.search(r"RPO\s+(?:is|of|<|:)?\s*(\d+(?:\.\d+)?)\s*(seconds?|minutes?)", combined, re.IGNORECASE)
 
-        # Personnel positions
         personnel: List[Dict[str, Any]] = []
-        word_nums = {
-            "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
-            "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
-            "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15,
-        }
         for pm in re.finditer(
             r"(?m)^\s*\d+\.\s+\*?\*?([^:\n*]+?)\s*:\s*([A-Z][A-Za-z.\s,\-]+?)\*?\*?\s*\r?\n([\s\S]{0,900}?)(?=\r?\n\s*\d+\.\s|\r?\n---|\r?\n##|\Z)",
             prop_text,
         ):
             role_title = pm.group(1).strip()
             candidate = pm.group(2).strip()
-            details = re.sub(r"\*+", "", pm.group(3))
+            details = pm.group(3).replace("*", "")
             ym = re.search(r"(?:([A-Za-z]+)\s*\()?(\d+)\)?\s*years?", details, re.IGNORECASE)
             yrs: Optional[float] = float(ym.group(2)) if ym else None
             if yrs is None:
-                wm = re.search(r"\b(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fourteen|fifteen)\b\s+years?", details, re.IGNORECASE)
+                wm = _WORD_YEARS_RE.search(details)
                 if wm:
-                    yrs = float(word_nums[wm.group(1).lower()])
+                    yrs = float(_WORD_NUMS[wm.group(1).lower()])
             cert_line_m = re.search(r"Certifications?\s*:\s*([^\n]+)", details, re.IGNORECASE)
             certs_str = cert_line_m.group(1).strip() if cert_line_m else ""
             lacks_certs = bool(re.search(r"does\s+not\s+possess|lacks", details, re.IGNORECASE))
@@ -974,14 +1129,13 @@ class ProcurementCorpusIndexer:
                 "lacks_mandatory_certs": lacks_certs,
             })
 
-        # Past performance references
         references: List[Dict[str, Any]] = []
         for rm in re.finditer(
             r"###\s*\d+\.\d+\s*Reference\s*\d+\s*:\s*([^\n]+)\n([\s\S]{0,420}?)(?=\n###\s|\n---|\n##|\Z)",
             prop_text,
         ):
             ref_title = rm.group(1).strip()
-            rbody = re.sub(r"\*+", "", rm.group(2))
+            rbody = rm.group(2).replace("*", "")
             val_m = re.search(r"Value\s*:\s*(\$[0-9,]+(?:\.[0-9]+)?(?:\s*(?:M|million))?)", rbody, re.IGNORECASE)
             val_num = parse_dollar_amount(val_m.group(1)) if val_m else None
             non_rel = bool(re.search(r"non-federal|commercial|not\s+fedramp", rbody, re.IGNORECASE))
@@ -1002,18 +1156,18 @@ class ProcurementCorpusIndexer:
     def _extract_dates(
         self, rfp_text: str, tet_text: str, ssdd_text: str, debrief_text: str, all_text: str
     ) -> Dict[str, Optional[str]]:
-        rfp_issued = parse_flexible_date(self._regex_group(rfp_text, r"Date Issued\*?\*?\s*:\s*([^\n]+)", ""))
-        tet_date = parse_flexible_date(self._regex_group(tet_text, r"Date of Consensus\*?\*?\s*:\s*([^\n]+)", ""))
-        ssdd_date = parse_flexible_date(self._regex_group(ssdd_text, r"\*\*Date\*\*\s*:\s*([^\n]+)", ""))
+        rfp_issued = parse_flexible_date(self._regex_group(rfp_text, r"Date Issued\*?\*?\s*:\s*([^\n]+)"))
+        tet_date = parse_flexible_date(self._regex_group(tet_text, r"Date of Consensus\*?\*?\s*:\s*([^\n]+)"))
+        ssdd_date = parse_flexible_date(self._regex_group(ssdd_text, r"\*\*Date\*\*\s*:\s*([^\n]+)"))
 
         debrief_recv = (
-            parse_flexible_date(self._regex_group(debrief_text, r"DATE OF DEBRIEFING DELIVERY\*?\*?\s*:\s*([^\n]+)", ""))
-            or parse_flexible_date(self._regex_group(all_text, r"written debriefing[^\n]*?(?:on|received:?)\s*([^\n.]+)", ""))
+            parse_flexible_date(self._regex_group(debrief_text, r"DATE OF DEBRIEFING DELIVERY\*?\*?\s*:\s*([^\n]+)"))
+            or parse_flexible_date(self._regex_group(all_text, r"written debriefing[^\n]*?(?:on|received:?)\s*([^\n.]+)"))
         )
-        q_due = parse_flexible_date(self._regex_group(debrief_text, r"questions[^\n]*?(?:by|due:?)\s*([^\n.)]+)", ""))
+        q_due = parse_flexible_date(self._regex_group(debrief_text, r"questions[^\n]*?(?:by|due:?)\s*([^\n.)]+)"))
         ans_deliv = (
-            parse_flexible_date(self._regex_group(debrief_text, r"(?:responses|answers)[^\n]*?(?:delivered|concluded)[^\n]*?(?:by|on|:)\s*([^\n.)]+)", ""))
-            or deb_concluded_fallback(all_text)
+            parse_flexible_date(self._regex_group(debrief_text, r"(?:responses|answers)[^\n]*?(?:delivered|concluded)[^\n]*?(?:by|on|:)\s*([^\n.)]+)"))
+            or parse_flexible_date(self._regex_group(all_text, r"Debriefing Concluded[^:\n]*:\s*([^\n]+)"))
             or debrief_recv
         )
 
@@ -1032,7 +1186,6 @@ class ProcurementCorpusIndexer:
         offerors: Dict[str, Dict[str, Any]],
         rfp_text: str,
         tet_text: str,
-        ssdd_text: str,
     ) -> List[Dict[str, Any]]:
         rows: List[Dict[str, Any]] = []
         prot = offerors["protester"]
@@ -1045,9 +1198,9 @@ class ProcurementCorpusIndexer:
         ssdd_files = [f for f, _ in self._docs_by_role("ssdd")]
 
         # 1. SLA Row
-        sla_req_m = re.search(r"minimum\s+[^\n.]*?(\d{2}\.\d+)%", rfp_text, re.IGNORECASE)
-        if sla_req_m or pm.get("sla_pct") or am.get("sla_pct"):
-            req_sla = float(sla_req_m.group(1)) if sla_req_m else 99.99
+        parsed_sla = extract_sla_threshold(rfp_text)
+        if parsed_sla is not None or pm.get("sla_pct") or am.get("sla_pct"):
+            req_sla = parsed_sla if parsed_sla is not None else 99.99
             p_sla = pm.get("sla_pct")
             a_sla = am.get("sla_pct")
             breach = a_sla is not None and a_sla < req_sla
@@ -1096,7 +1249,10 @@ class ProcurementCorpusIndexer:
             tet_text,
             re.IGNORECASE,
         )
-        if unstated_m and ("not mention" in tet_text.lower() or "unstated" in tet_text.lower() or "bridge" in unstated_m.group(1).lower()):
+        if unstated_m and (
+            re.search(r"not mention|unstated", tet_text, re.IGNORECASE)
+            or "bridge" in unstated_m.group(1).lower()
+        ):
             rows.append({
                 "id": "CMP-03",
                 "factor": "Factor 1",
@@ -1114,49 +1270,57 @@ class ProcurementCorpusIndexer:
             })
 
         # 4. Key Personnel Rows
-        req_years = [10.0, 8.0, 7.0]
+        req_years = (10.0, 8.0, 7.0)
         p_staff = pm.get("personnel", [])
         a_staff = am.get("personnel", [])
-        max_staff = max(len(p_staff), len(a_staff))
-        for idx in range(max_staff):
-            ps = p_staff[idx] if idx < len(p_staff) else {}
-            as_ = a_staff[idx] if idx < len(a_staff) else {}
-            role_label = ps.get("role") or as_.get("role") or f"Key Personnel #{idx + 1}"
+        factor_2_mands = next((f.get("mandatory_minimums", []) for f in factors if f["weight_rank"] == 2), [])
+        for idx in range(max(len(p_staff), len(a_staff))):
+            protester_staff = p_staff[idx] if idx < len(p_staff) else {}
+            awardee_staff = a_staff[idx] if idx < len(a_staff) else {}
+            role_label = protester_staff.get("role") or awardee_staff.get("role") or f"Key Personnel #{idx + 1}"
             min_yr = req_years[idx] if idx < len(req_years) else 5.0
-            # Try matching exact requirement from factor 2 mandatory minimums
-            f2 = next((f for f in factors if f["weight_rank"] == 2), {})
-            for mm in f2.get("mandatory_minimums", []):
-                if role_label.split()[0].lower() in mm.lower():
+            role_first_word = role_label.split()[0].lower()
+            for mm in factor_2_mands:
+                if role_first_word in mm.lower():
                     ym = re.search(r"(\d+)\s*years", mm, re.IGNORECASE)
                     if ym:
                         min_yr = float(ym.group(1))
                         break
-            p_yr = ps.get("years")
-            a_yr = as_.get("years")
-            p_surname = ps.get("candidate", "Staff").split(",")[0].split()[-1]
-            a_surname = as_.get("candidate", "Staff").split(",")[0].split()[-1]
-            cert_breach = bool(as_.get("lacks_mandatory_certs"))
+            p_yr = protester_staff.get("years")
+            a_yr = awardee_staff.get("years")
+            p_surname = protester_staff.get("candidate", "Staff").split(",")[0].split()[-1]
+            a_surname = awardee_staff.get("candidate", "Staff").split(",")[0].split()[-1]
+            cert_breach = bool(awardee_staff.get("lacks_mandatory_certs"))
             yr_breach = a_yr is not None and a_yr < min_yr
             is_crit = idx == 0 and (yr_breach or cert_breach)
+            if a_yr is not None and (yr_breach or cert_breach):
+                variance = f"{(a_yr - min_yr):+.0f} yrs" + (" / Missing Certs" if cert_breach else "")
+            else:
+                variance = "Exceeds"
+            if is_crit:
+                tet_disp, status = "Waived Mandatory Minimum", "CRITICAL"
+            elif yr_breach:
+                tet_disp, status = "Unnoted Shortfall", "WARNING"
+            else:
+                tet_disp, status = "Verified", "PASS"
             rows.append({
                 "id": f"CMP-0{4 + idx}",
                 "factor": "Factor 2",
-                "requirement": f"{role_label}",
+                "requirement": role_label,
                 "clause_ref": f"RFP L.4.{idx + 1}",
                 "weight_rank": 2,
                 "threshold": f">= {min_yr:.0f} yrs" + (" + Pro/CISSP" if idx == 0 else ""),
                 "protester_value": f"{p_yr:.0f} yrs ({p_surname})" if p_yr is not None else "Compliant",
                 "awardee_value": f"{a_yr:.0f} yrs ({a_surname})" if a_yr is not None else "N/A",
-                "variance": f"{(a_yr - min_yr):+.0f} yrs" + (" / Missing Certs" if cert_breach else "") if (a_yr is not None and (yr_breach or cert_breach)) else "Exceeds",
-                "tet_disposition": "Waived Mandatory Minimum" if is_crit else ("Unnoted Shortfall" if yr_breach else "Verified"),
-                "status": "CRITICAL" if is_crit else ("WARNING" if yr_breach else "PASS"),
+                "variance": variance,
+                "tet_disposition": tet_disp,
+                "status": status,
                 "category_code": "GR-03" if (is_crit or yr_breach) else "NOMINAL",
                 "source_cite": find_line_citation(self.documents, re.escape(a_surname), tet_files + rfp_files),
             })
 
         # 5. Past Performance Relevance Rows
-        pp_thresh_m = re.search(r"total\s+contract\s+value\s*>=\s*(\$[0-9,]+(?:\.[0-9]+)?)", rfp_text, re.IGNORECASE)
-        pp_thresh = parse_dollar_amount(pp_thresh_m.group(1)) if pp_thresh_m else 50_000_000.0
+        pp_thresh = extract_past_perf_threshold(rfp_text) or 50_000_000.0
         p_refs = pm.get("references", [])
         a_refs = am.get("references", [])
         for r_idx in range(max(len(p_refs), len(a_refs))):
@@ -1165,6 +1329,12 @@ class ProcurementCorpusIndexer:
             pv = pr.get("value")
             av = ar.get("value")
             breach = av is not None and (av < pp_thresh or ar.get("non_relevant"))
+            if breach and r_idx == 0:
+                pp_status = "CRITICAL"
+            elif breach:
+                pp_status = "WARNING"
+            else:
+                pp_status = "PASS"
             rows.append({
                 "id": f"CMP-PP{r_idx + 1}",
                 "factor": "Factor 3",
@@ -1176,7 +1346,7 @@ class ProcurementCorpusIndexer:
                 "awardee_value": format_compact_currency(av) if av else "N/A",
                 "variance": f"{format_compact_currency(av - pp_thresh)} ({pp_thresh / av:.1f}x smaller)" if (av and breach) else "Relevant",
                 "tet_disposition": "Rated Satisfactory Despite Non-Relevance" if breach else "Verified",
-                "status": "CRITICAL" if (breach and r_idx == 0) else ("WARNING" if breach else "PASS"),
+                "status": pp_status,
                 "category_code": "GR-04" if breach else "NOMINAL",
                 "source_cite": find_line_citation(self.documents, r"Retail|Relevance|Past Performance", tet_files + rfp_files),
             })
@@ -1244,14 +1414,7 @@ class ProcurementCorpusIndexer:
         print(f"Indexed corpus exported to: {output_path}")
 
 
-def deb_concluded_fallback(text: str) -> Optional[str]:
-    m = re.search(r"Debriefing Concluded[^:\n]*:\s*([^\n]+)", text, re.IGNORECASE)
-    return parse_flexible_date(m.group(1)) if m else None
-
-
 def main() -> None:
-    import argparse
-
     configure_safe_stdio()
     parser = argparse.ArgumentParser(description="Dynamic Procurement Corpus Indexer")
     parser.add_argument("data_pos", nargs="?", default=None, help="Optional positional path to procurement directory")
