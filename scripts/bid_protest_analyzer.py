@@ -107,6 +107,17 @@ TAXONOMY_CATALOG: List[Dict[str, str]] = [
 
 TAXONOMY_BY_CODE: Dict[str, Dict[str, str]] = {item["code"]: item for item in TAXONOMY_CATALOG}
 
+_REQUIRED_GROUND_FIELDS = (
+    "title",
+    "category_code",
+    "far_citation",
+    "gao_precedent",
+    "factual_basis",
+    "agency_error",
+    "prejudice_analysis",
+    "agency_defense_rebuttal",
+)
+
 
 def _load_json_override(path: str, flag_name: str, expected_type: type, type_label: str) -> Any:
     """Loads and validates an explicit JSON override file without TOCTOU pre-checks."""
@@ -227,12 +238,22 @@ class BidProtestAnalyzer:
         self.taxonomy_audit: List[Dict[str, Any]] = []
         self._investigated: bool = False
 
+    def _validate_procurement_index(self) -> None:
+        offerors = self.procurement_index.get("offerors")
+        if not isinstance(offerors, dict):
+            raise ValueError("procurement_index 'offerors' must be a JSON object")
+        for role in ("protester", "awardee"):
+            party = offerors.get(role)
+            if not isinstance(party, dict) or not isinstance(party.get("name"), str):
+                raise ValueError(f"procurement_index offerors.{role} must be a JSON object with string 'name'")
+
     def _apply_index_override(self) -> None:
         if self.index_override_path is not None:
             override_idx = _load_json_override(
                 self.index_override_path, "--index-json", dict, "JSON object"
             )
             self.procurement_index.update(override_idx)
+        self._validate_procurement_index()
 
     def load_corpus(self) -> None:
         """Loads and indexes all supported procurement files in data_dir / file_paths."""
@@ -345,7 +366,11 @@ class BidProtestAnalyzer:
         )
         if not unstated_quote_m:
             return
-        first_word = unstated_quote_m.group(1).split()[0]
+        unlisted_feature = unstated_quote_m.group(1).strip(" '\"")
+        feature_words = unlisted_feature.split()
+        if not feature_words:
+            return
+        first_word = feature_words[0]
         has_unstated_signal = (
             self._any_doc_matches(r"unstated\s+criteria|not\s+mention|undisclosed\s+criterion|neither\s+section\s+l\s+nor\s+section\s+m")
             or bool(rfp_text and not re.search(re.escape(first_word), rfp_text, re.IGNORECASE))
@@ -353,7 +378,6 @@ class BidProtestAnalyzer:
         if not has_unstated_signal:
             return
 
-        unlisted_feature = unstated_quote_m.group(1).strip(" '\"")
         p_f1_rating = prot.get("factor_ratings", {}).get("Factor 1", "Acceptable")
         elevated_m = re.search(r"reduced\s+[^\n]*?from\s+([A-Za-z]+)\s+to\s+([A-Za-z]+)", tet_text, re.IGNORECASE)
         from_rating = elevated_m.group(1) if elevated_m else "Outstanding"
@@ -700,6 +724,9 @@ class BidProtestAnalyzer:
             for idx, item in enumerate(prebuilt):
                 if not isinstance(item, dict):
                     raise ValueError(f"--grounds-json entry {idx} must be a JSON object, got {type(item).__name__}")
+                missing = [k for k in _REQUIRED_GROUND_FIELDS if k not in item]
+                if missing:
+                    raise ValueError(f"--grounds-json entry {idx} missing required field(s): {', '.join(missing)}")
                 score = int(item.get("viability_score", 90))
                 if score < MIN_VIABILITY_THRESHOLD:
                     continue

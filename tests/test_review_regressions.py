@@ -30,6 +30,7 @@ from scripts.build_dashboard import (
     compute_dashboard_payload,
     create_dashboard_server,
     detect_host_system_theme,
+    render_dashboard_html,
     serve_dashboard,
 )
 from scripts.corpus_indexer import (
@@ -648,6 +649,110 @@ class TestAmbientEnvIsolation(unittest.TestCase):
                 self.assertEqual(detect_host_system_theme(), "dark")
             with mock.patch.dict(os.environ, {"GTK_THEME": ""}, clear=False):
                 self.assertEqual(detect_host_system_theme(), "light")
+
+
+class TestP0SecurityAndCrashRegressions(unittest.TestCase):
+    def test_embedded_dashboard_json_escapes_html_script_breakout(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            doc_path = os.path.join(tmpdir, "notes.md")
+            payload_text = "Comment <!-- <script>alert(1)</script> --> & more"
+            with open(doc_path, "w", encoding="utf-8") as f:
+                f.write(payload_text)
+            html_out = render_dashboard_html(data_dir=tmpdir, system_theme="light")
+            m = re.search(
+                r'<script id="embedded-audit-data" type="application/json">(.*?)</script>',
+                html_out,
+                re.DOTALL,
+            )
+            self.assertIsNotNone(m)
+            raw_json = m.group(1)
+            self.assertNotIn("<", raw_json)
+            self.assertNotIn(">", raw_json)
+            self.assertNotIn("&", raw_json)
+            parsed = json.loads(raw_json)
+            self.assertEqual(
+                parsed["procurement_index"]["documents_manifest"][0]["content"],
+                payload_text,
+            )
+
+    def test_svg_weight_rank_escaped_against_xss(self):
+        with open(TEMPLATE_PATH, "r", encoding="utf-8") as f:
+            tpl = f.read()
+        self.assertIn("escapeHtml(f.weight_rank)", tpl)
+        self.assertNotIn("Rank #' + f.weight_rank + '</text>'", tpl)
+        if shutil.which("node") is not None:
+            js_esc = _extract_js_block("function escapeHtml(", "function fmtCompactCurrency(")
+            js_rating = _extract_js_block("function ratingToNumeric(", "/* =====================================================================\n         3. RENDER KPI")
+            js_svg = _extract_js_block("function computeFactorRatingShift(", "/* =====================================================================\n         5. 3D EVIDENTIARY")
+            runner = (
+                "const fakeWrap = { innerHTML: '' };\n"
+                "const fakeFoot = { textContent: '' };\n"
+                "const document = { getElementById: (id) => id === 'tradeoff-svg-container' ? fakeWrap : fakeFoot };\n"
+                "const AppState = { resolvedTheme: 'light', chartMode: 'shift', data: { grounds: [], procurement_index: {\n"
+                "  offerors: { protester: { name: 'Alpha', factor_ratings: {} }, awardee: { name: 'Beta', factor_ratings: {} } },\n"
+                "  factors: [{ id: 'Factor 1', name: 'Tech', weight_rank: '</text><image href=x onerror=alert(1)><text>' }]\n"
+                "} } };\n"
+                + js_esc + "\n" + js_rating + "\n" + js_svg + "\n"
+                + "renderTradeoffSVG(); console.log(fakeWrap.innerHTML);\n"
+            )
+            proc = subprocess.run(["node", "-e", runner], capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertNotIn("<image", proc.stdout)
+            self.assertIn("&lt;image", proc.stdout)
+
+    def test_unstated_criteria_whitespace_match_does_not_crash(self):
+        for body in (
+            "# TECHNICAL EVALUATION TEAM\nSignificant Weakness: failure to include  .\n",
+            '# TECHNICAL EVALUATION TEAM\nOfferor did not propose "   ".\n',
+            "# TECHNICAL EVALUATION TEAM\nOfferor did not propose   ",
+        ):
+            analyzer = BidProtestAnalyzer()
+            analyzer.load_from_memory({"tet_report.md": body})
+            grounds = analyzer.run_investigation()
+            self.assertIsInstance(grounds, list)
+
+    def test_api_analyze_rejects_negative_price_nan_and_malformed_overrides(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dash_path = os.path.join(tmpdir, "dashboard.html")
+            server, stop_event = create_dashboard_server(
+                dashboard_path=dash_path,
+                data_dir=SYNTHETIC_DIR,
+                file_paths=[],
+                grounds_json=None,
+                index_json=None,
+                port=0,
+            )
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                bad_bodies = [
+                    json.dumps({"documents": [], "overrides": {"protester_price": "-$500"}}).encode("utf-8"),
+                    b'{"documents": [], "overrides": {"protester_price": NaN}}',
+                    b'{"documents": [], "overrides": {"awardee_price": Infinity}}',
+                    json.dumps({"documents": [{"filename": "g.json", "content": '[{"count_id": "COUNT I"}]'}]}).encode("utf-8"),
+                    json.dumps({"documents": [{"filename": "i.json", "content": '{"solicitation_id": "X", "offerors": null}'}]}).encode("utf-8"),
+                ]
+                for raw in bad_bodies:
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    try:
+                        conn.request(
+                            "POST",
+                            "/api/analyze",
+                            body=raw,
+                            headers={"Content-Type": "application/json", "Content-Length": str(len(raw))},
+                        )
+                        resp = conn.getresponse()
+                        body = json.loads(resp.read().decode("utf-8"))
+                        self.assertEqual(resp.status, 400, f"Expected 400 for {raw!r}, got {resp.status}: {body}")
+                        self.assertIn("error", body)
+                    finally:
+                        conn.close()
+            finally:
+                stop_event.set()
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=3)
 
 
 if __name__ == "__main__":

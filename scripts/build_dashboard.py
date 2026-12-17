@@ -10,6 +10,7 @@ HTTP + Server-Sent Events (SSE) live streaming.
 
 import argparse
 import json
+import math
 import os
 import platform
 import stat
@@ -114,12 +115,14 @@ def _parse_override_price(raw: Any, field_name: str) -> Optional[float]:
     if raw is None:
         return None
     if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-        if raw < 0:
-            raise ValueError(f"{field_name} must be non-negative")
+        if not math.isfinite(raw) or raw < 0:
+            raise ValueError(f"{field_name} must be a finite non-negative number")
         return float(raw)
     text = str(raw).strip()
     if not text:
         return None
+    if text.startswith("-"):
+        raise ValueError(f"{field_name} must be non-negative")
     parsed = parse_dollar_amount(text if "$" in text else f"${text}")
     if parsed is None:
         raise ValueError(f"Invalid currency value for {field_name}: {raw!r}")
@@ -223,7 +226,12 @@ def render_dashboard_html(
         system_theme=system_theme,
     )
 
-    serialized = json.dumps(payload, ensure_ascii=True).replace("</", "<\\/")
+    serialized = (
+        json.dumps(payload, ensure_ascii=True, allow_nan=False)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
     return template_html.replace("__DASHBOARD_DATA_JSON__", serialized)
 
 
@@ -315,9 +323,13 @@ class _HttpRequestError(Exception):
         self.message = message
 
 
+def _reject_nonstandard_json_constant(token: str) -> None:
+    raise _HttpRequestError(400, f"Invalid JSON numeric constant: {token}")
+
+
 def _parse_analyze_payload(raw_body: str) -> Tuple[Dict[str, str], Dict[str, str], Optional[Dict[str, Any]]]:
     try:
-        req = json.loads(raw_body)
+        req = json.loads(raw_body, parse_constant=_reject_nonstandard_json_constant)
     except json.JSONDecodeError as exc:
         raise _HttpRequestError(400, f"Malformed JSON body: {exc.msg}") from exc
 
@@ -503,6 +515,9 @@ def create_dashboard_server(
                 return
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})
+                return
+            except Exception as exc:
+                self._send_json(500, {"error": f"Failed to analyze corpus: {exc}"})
                 return
 
             self._send_json(200, payload)
