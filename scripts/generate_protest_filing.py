@@ -40,8 +40,8 @@ def _render_pleading_markdown(
     prog_title = procurement_index.get("program_title", "Federal Procurement")
     prot_short = prot.get("short_name", prot["name"])
     awd_short = awd.get("short_name", awd["name"])
-    rfp_date = procurement_index.get("timeline", {}).get("rfp_issued") or "Not Provided"
-    q_due = procurement_index.get("debriefing", {}).get("questions_due") or deadlines["debriefing_received"]
+    rfp_date = (procurement_index.get("timeline") or {}).get("rfp_issued") or "Not Provided"
+    q_due = (procurement_index.get("debriefing") or {}).get("questions_due") or deadlines["debriefing_received"]
 
     filing_lines = [
         "# BEFORE THE COMPTROLLER GENERAL OF THE UNITED STATES",

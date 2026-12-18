@@ -112,12 +112,14 @@ class LocalCorpusEngine:
             self.load_corpus()
 
     def load_corpus(self) -> None:
-        for name, raw in load_corpus_documents(self.data_dir, self.file_paths).items():
-            self.documents[name] = raw
-            self.clean_docs[name] = clean_text(raw)
+        loaded = load_corpus_documents(self.data_dir, self.file_paths)
+        self.documents = dict(loaded)
+        self.clean_docs = {name: clean_text(raw) for name, raw in loaded.items()}
 
     def search(self, query: str, top_k: int = 3) -> List[Tuple[str, float, str]]:
         """Performs lexical, exact phrase, and token-match scoring."""
+        if top_k <= 0:
+            return []
         query_lower = query.lower()
         results = []
 

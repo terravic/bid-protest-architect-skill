@@ -474,7 +474,8 @@ class TestEncodingAndSubprocessSafety(unittest.TestCase):
             with open(pdf_path, "wb") as f:
                 f.write(b"%PDF-1.4\n")
             fake_proc = mock.Mock(returncode=0, stdout="Extracted PDF content")
-            with mock.patch("scripts.corpus_indexer.subprocess.run", return_value=fake_proc) as run_mock:
+            with mock.patch("scripts.corpus_indexer._get_pdf_reader_cls", return_value=None), \
+                 mock.patch("scripts.corpus_indexer.subprocess.run", return_value=fake_proc) as run_mock:
                 out = extract_text_from_pdf(pdf_path)
             self.assertEqual(out, "Extracted PDF content")
             args, kwargs = run_mock.call_args
@@ -753,6 +754,343 @@ class TestP0SecurityAndCrashRegressions(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 thread.join(timeout=3)
+
+
+class TestP1P2Regressions(unittest.TestCase):
+    def test_strict_override_validation_and_bom_body_on_api_analyze(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dash_path = os.path.join(tmpdir, "dashboard.html")
+            server, stop_event = create_dashboard_server(
+                dashboard_path=dash_path,
+                data_dir=SYNTHETIC_DIR,
+                file_paths=[],
+                grounds_json=None,
+                index_json=None,
+                port=0,
+            )
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                def post(raw_bytes):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    try:
+                        conn.request(
+                            "POST",
+                            "/api/analyze",
+                            body=raw_bytes,
+                            headers={"Content-Type": "application/json", "Content-Length": str(len(raw_bytes))},
+                        )
+                        resp = conn.getresponse()
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                    finally:
+                        conn.close()
+
+                bad_requests = [
+                    {"documents": [], "overrides": {"protester_price": "10,00"}},
+                    {"documents": [], "overrides": {"protester_price": "foo -$500"}},
+                    {"documents": [], "overrides": {"awardee_price": "($500)"}},
+                    {"documents": [], "overrides": {"awardee_price": "100-200"}},
+                    {"documents": [], "overrides": {"protester_price": ["$500"]}},
+                    {"documents": [], "overrides": {"solicitation_id": 123}},
+                    {"documents": [], "overrides": {"debriefing_concluded": ["2026-09-18"]}},
+                    {"documents": [], "overrides": {"debriefing_concluded": "not a date 2026-09-18"}},
+                    {"documents": [{"filename": "meta.json", "content": '{"solicitation_id": "X", "extra": NaN}'}]},
+                    {"documents": [{"filename": "g.json", "content": json.dumps([{
+                        "count_id": "COUNT I", "title": "T", "category_code": "GR-01",
+                        "far_citation": "FAR 15.305", "gao_precedent": "B-1",
+                        "factual_basis": "F", "agency_error": "E",
+                        "prejudice_analysis": "P", "agency_defense_rebuttal": "R",
+                        "viability_score": True,
+                    }])}]},
+                    {"documents": [{"filename": "g.json", "content": json.dumps([{
+                        "count_id": "COUNT I", "title": "T", "category_code": "GR-01",
+                        "far_citation": "FAR 15.305", "gao_precedent": "B-1",
+                        "factual_basis": "F", "agency_error": "E",
+                        "prejudice_analysis": "P", "agency_defense_rebuttal": "R",
+                        "viability_score": 90, "source_citations": "not-a-list",
+                    }])}]},
+                ]
+                for payload in bad_requests:
+                    status, body = post(json.dumps(payload).encode("utf-8"))
+                    self.assertEqual(status, 400, f"Expected 400 for {payload!r}, got {status}: {body}")
+                    self.assertIn("error", body)
+
+                # Valid UTF-8 BOM body with 50M and explicit 0 price override
+                valid_bom = b"\xef\xbb\xbf" + json.dumps({
+                    "documents": [],
+                    "overrides": {"protester_price": "50M", "awardee_price": 0, "debriefing_concluded": "2026-09-18"},
+                }).encode("utf-8")
+                status, data = post(valid_bom)
+                self.assertEqual(status, 200, data)
+                self.assertEqual(data["procurement_index"]["offerors"]["protester"]["evaluated_price"], 50_000_000.0)
+                self.assertEqual(data["procurement_index"]["offerors"]["awardee"]["evaluated_price"], 0.0)
+            finally:
+                stop_event.set()
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=3)
+
+    def test_index_and_grounds_override_validation_and_reload_resets_state(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            nan_idx = os.path.join(tmpdir, "nan_idx.json")
+            with open(nan_idx, "w", encoding="utf-8") as f:
+                f.write('{"solicitation_id": "X", "bad": NaN}')
+            with self.assertRaises(ValueError):
+                BidProtestAnalyzer(data_dir=SYNTHETIC_DIR, index_override_path=nan_idx).load_corpus()
+
+            for bad_idx in (
+                {"offerors": {"protester": {"name": "   "}, "awardee": {"name": "B"}}},
+                {"offerors": {"protester": {"name": "A", "evaluated_price": "bad"}, "awardee": {"name": "B"}}},
+                {"factors": "not-a-list"},
+                {"debriefing": {"received_date": "2026-02-30"}},
+                {"non_price_vs_price_weight": 42},
+            ):
+                p = os.path.join(tmpdir, "bad_idx.json")
+                with open(p, "w", encoding="utf-8") as f:
+                    json.dump(bad_idx, f)
+                with self.assertRaises(ValueError):
+                    BidProtestAnalyzer(data_dir=SYNTHETIC_DIR, index_override_path=p).load_corpus()
+
+            # Flexible date string in --index-json works in get_deadlines()
+            flex_idx = os.path.join(tmpdir, "flex_idx.json")
+            with open(flex_idx, "w", encoding="utf-8") as f:
+                json.dump({"debriefing": {"received_date": "September 14, 2026", "answers_delivered": "September 18, 2026"}}, f)
+            a_flex = BidProtestAnalyzer(data_dir=SYNTHETIC_DIR, index_override_path=flex_idx)
+            a_flex.load_corpus()
+            self.assertEqual(a_flex.get_deadlines()["cica_stay_iso"], "2026-09-23")
+
+            # Reloading analyzer clears stale investigation grounds
+            a_reload = BidProtestAnalyzer(data_dir=SYNTHETIC_DIR)
+            self.assertEqual(len(a_reload.run_investigation()), 5)
+            a_reload.load_from_memory({"memo.md": "Clean neutral procurement memo."})
+            report = a_reload.generate_report()
+            self.assertEqual(a_reload.grounds, [])
+            self.assertIn("0 independent protest counts", report)
+
+            # Reloading indexer and search engine drops deleted files
+            doc_a = os.path.join(tmpdir, "doc_a.md")
+            doc_b = os.path.join(tmpdir, "doc_b.md")
+            for p in (doc_a, doc_b):
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write("Mandatory requirement shall operate continuously.")
+            idx_dir = os.path.join(tmpdir, "corpus")
+            os.makedirs(idx_dir)
+            shutil.copy(doc_a, os.path.join(idx_dir, "doc_a.md"))
+            shutil.copy(doc_b, os.path.join(idx_dir, "doc_b.md"))
+
+            indexer = ProcurementCorpusIndexer(data_dir=idx_dir)
+            self.assertEqual(len(indexer.load_documents()), 2)
+            engine = LocalCorpusEngine(data_dir=idx_dir)
+            self.assertEqual(len(engine.documents), 2)
+            os.unlink(os.path.join(idx_dir, "doc_b.md"))
+            self.assertEqual(list(indexer.load_documents().keys()), ["doc_a.md"])
+            engine.load_corpus()
+            self.assertEqual(list(engine.documents.keys()), ["doc_a.md"])
+            self.assertEqual(engine.search("mandatory", top_k=0), [])
+            self.assertEqual(engine.search("mandatory", top_k=-1), [])
+
+            with self.assertRaises(ValueError):
+                indexer.export_index("   ")
+
+    def test_corpus_parser_edge_cases_handles_and_metrics(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # PDF handle closed when using reader_cls and TJ unescaping in stdlib fallback
+            pdf_path = os.path.join(tmpdir, "sample.pdf")
+            with open(pdf_path, "wb") as f:
+                f.write(b"%PDF-1.4\nstream\n[(Section \\(L.3\\) \\\\ SLA)] TJ\nendstream\n")
+
+            closed_flag = {"closed": False}
+
+            class FakeReader:
+                def __init__(self, stream):
+                    self.stream = stream
+                    self.pages = [mock.Mock(extract_text=lambda: "Page text from stream")]
+
+            with mock.patch("scripts.corpus_indexer._get_pdf_reader_cls", return_value=FakeReader):
+                orig_open = open
+
+                def tracking_open(path, mode="r", *args, **kwargs):
+                    fh = orig_open(path, mode, *args, **kwargs)
+                    if path == pdf_path and "b" in mode:
+                        orig_close = fh.close
+
+                        def wrapped_close():
+                            closed_flag["closed"] = True
+                            return orig_close()
+
+                        fh.close = wrapped_close
+                    return fh
+
+                with mock.patch("builtins.open", side_effect=tracking_open):
+                    txt = extract_text_from_pdf(pdf_path)
+            self.assertEqual(txt, "Page text from stream")
+            self.assertTrue(closed_flag["closed"])
+
+            with mock.patch("scripts.corpus_indexer._get_pdf_reader_cls", return_value=None), \
+                 mock.patch("scripts.corpus_indexer.subprocess.run", side_effect=FileNotFoundError):
+                fallback_txt = extract_text_from_pdf(pdf_path)
+            self.assertIn("Section (L.3) \\ SLA", fallback_txt)
+
+            # Disambiguated basename must not overwrite an existing non-colliding relative name
+            root_d = os.path.join(tmpdir, "root_d")
+            other_d = os.path.join(tmpdir, "other_d")
+            os.makedirs(os.path.join(root_d, "sub1"))
+            os.makedirs(os.path.join(other_d, "sub1"))
+            os.makedirs(os.path.join(other_d, "sub2"))
+            p_root = os.path.join(root_d, "sub1", "rfp.md")
+            p_o1 = os.path.join(other_d, "sub1", "rfp.md")
+            p_o2 = os.path.join(other_d, "sub2", "rfp.md")
+            for p, content in ((p_root, "root"), (p_o1, "o1"), (p_o2, "o2")):
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write(content)
+            docs = ProcurementCorpusIndexer(data_dir=root_d, file_paths=[p_o1, p_o2]).load_documents()
+            self.assertEqual(len(docs), 3)
+
+            # Whitespace/punctuation candidate name, $XX.XM fallback price, 10x SLA downtime, non_relevant PP
+            self.assertFalse(ProcurementCorpusIndexer._same_entity("   ", "Apex"))
+            idx = ProcurementCorpusIndexer()
+            idx.load_from_memory({
+                "rfp.md": (
+                    "# SOLICITATION NO. EDGE-2026-01\n"
+                    "Minimum monthly availability of 99.99%.\n"
+                    "Factor 3: Past Performance value >= $50,000,000.\n"
+                ),
+                "awardee_proposal.md": (
+                    "**Offeror**: Beta Systems\n"
+                    "Target SLA: monthly availability of 99.90% uptime.\n"
+                    "1. **Lead Architect: , Ph.D.**\n"
+                    "   - Experience: 4 years cloud engineering.\n"
+                    "### 3.1 Reference 1: Commercial Portal\n"
+                    "- Value: $60,000,000.00\n"
+                    "- Relevance: non-federal commercial retail.\n"
+                ),
+                "ssdd.md": (
+                    "# SOURCE SELECTION DECISION\n"
+                    "I hereby select **Beta Systems** for award in the amount of $82.2M.\n"
+                ),
+            })
+            mat = idx.extract_evaluation_matrix()
+            self.assertEqual(mat["offerors"]["awardee"]["evaluated_price"], 82_200_000.0)
+            sla_row = next(r for r in mat["compliance_rows"] if r["id"] == "CMP-01")
+            self.assertIn("10x downtime", sla_row["variance"])
+            pp_row = next(r for r in mat["compliance_rows"] if r["id"] == "CMP-PP1")
+            self.assertEqual(pp_row["status"], "CRITICAL")
+            self.assertEqual(pp_row["variance"], "Non-Relevant Scope")
+
+    def test_dashboard_atomic_write_permissions_and_cache_in_data_dir(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rfp = os.path.join(tmpdir, "rfp.md")
+            with open(rfp, "w", encoding="utf-8") as f:
+                f.write("# SOLICITATION NO. CACHE-2026-01\nMinimum 99.99% uptime.\n")
+            dash_inside = os.path.join(tmpdir, "dashboard.html")
+
+            with mock.patch("scripts.build_dashboard.render_dashboard_html", wraps=render_dashboard_html) as spy:
+                server, stop_event = create_dashboard_server(
+                    dashboard_path=dash_inside,
+                    data_dir=tmpdir,
+                    file_paths=[],
+                    grounds_json=None,
+                    index_json=None,
+                    port=0,
+                )
+                port = server.server_address[1]
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    for _ in range(3):
+                        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                        try:
+                            conn.request("GET", "/")
+                            resp = conn.getresponse()
+                            resp.read()
+                            self.assertEqual(resp.status, 200)
+                        finally:
+                            conn.close()
+                    self.assertEqual(spy.call_count, 1)
+                finally:
+                    stop_event.set()
+                    server.shutdown()
+                    server.server_close()
+                    thread.join(timeout=3)
+
+            if os.name != "nt":
+                mode = os.stat(dash_inside).st_mode & 0o777
+                self.assertEqual(mode, 0o644)
+
+    def test_js_override_parity_json_guard_svg_label_and_aria(self):
+        with open(os.path.join(ROOT_DIR, "dashboard.html"), "r", encoding="utf-8") as f:
+            html_out = f.read()
+        for token in (
+            'role="tab"',
+            'aria-selected="true"',
+            'aria-expanded="false"',
+            'aria-controls="corpus-drawer"',
+            'aria-sort="ascending"',
+        ):
+            self.assertIn(token, html_out, f"Missing accessibility attribute {token}")
+
+        if shutil.which("node") is None:
+            return
+
+        js_fmt = _extract_js_block("function fmtCompactCurrency(", "function hexToRgb(")
+        js_engine = _extract_js_block("function parseDollarJS(", "/* =====================================================================\n         7. CORPUS LOADER")
+        js_esc = _extract_js_block("function escapeHtml(", "function fmtCompactCurrency(")
+        js_rating = _extract_js_block("function ratingToNumeric(", "/* =====================================================================\n         3. RENDER KPI")
+        js_svg = _extract_js_block("function computeFactorRatingShift(", "/* =====================================================================\n         5. 3D EVIDENTIARY")
+
+        runner = (
+            "const AppState = { resolvedTheme: 'light', chartMode: 'tradeoff', data: { system_theme: 'light', grounds: [], procurement_index: {\n"
+            "  offerors: { protester: { name: 'Alpha', evaluated_price: 20e6, factor_ratings: { 'Factor 1': 'Good' } },\n"
+            "              awardee: { name: 'Beta', evaluated_price: 18e6, factor_ratings: { 'Factor 1': 'Good' } } },\n"
+            "  factors: [{ id: 'Factor 1', name: 'Tech', weight_rank: 1 }]\n"
+            "} } };\n"
+            "let fakeOverrides = {};\n"
+            "const fakeWrap = { innerHTML: '' };\n"
+            "const fakeFoot = { textContent: '' };\n"
+            "const document = { getElementById: (id) => {\n"
+            "  if (id === 'tradeoff-svg-container') return fakeWrap;\n"
+            "  if (id === 'chart-foot-left') return fakeFoot;\n"
+            "  return { value: fakeOverrides[id] || '' };\n"
+            "} };\n"
+            + js_esc + "\n" + js_fmt + "\n" + js_rating + "\n" + js_svg + "\n" + js_engine + "\n"
+            + """
+            renderTradeoffSVG();
+            const compliantSvg = fakeWrap.innerHTML;
+            const results = {
+              compliantSvgHasLawful: compliantSvg.includes('Lawful 4.00'),
+              compliantSvgHasIneligible: compliantSvg.includes('Ineligible'),
+              dollarNeg: parseDollarJS('-$500'),
+              dollar50M: parseDollarJS('50M'),
+              errNegPrice: false,
+              errCommaPrice: false,
+              errBadDate: false,
+              errBrokenJson: false,
+              zeroPriceVal: null,
+            };
+            const memo = [{ filename: 'm.md', role: 'supplemental', role_label: 'S', content: 'Neutral memo' }];
+            try { fakeOverrides = { 'override-prot-price': '-$500' }; runClientSideAudit(memo); } catch (_) { results.errNegPrice = true; }
+            try { fakeOverrides = { 'override-prot-price': '10,00' }; runClientSideAudit(memo); } catch (_) { results.errCommaPrice = true; }
+            try { fakeOverrides = { 'override-debrief-end': '2026-02-30' }; runClientSideAudit(memo); } catch (_) { results.errBadDate = true; }
+            try { fakeOverrides = {}; runClientSideAudit([{ filename: 'bad.json', role: 'structured_bundle', role_label: 'JSON', content: '{broken' }]); } catch (_) { results.errBrokenJson = true; }
+            fakeOverrides = { 'override-prot-price': '0' };
+            const zeroRes = runClientSideAudit([{ filename: 'p.md', role: 'protester_proposal', role_label: 'P', content: 'Submitted Price: $10,000,000' }]);
+            results.zeroPriceVal = zeroRes.procurement_index.offerors.protester.evaluated_price;
+            console.log(JSON.stringify(results));
+            """
+        )
+        proc = subprocess.run(["node", "-e", runner], capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        res = json.loads(proc.stdout)
+        self.assertTrue(res["compliantSvgHasLawful"])
+        self.assertFalse(res["compliantSvgHasIneligible"])
+        self.assertIsNone(res["dollarNeg"])
+        self.assertEqual(res["dollar50M"], 50_000_000)
+        self.assertTrue(res["errNegPrice"])
+        self.assertTrue(res["errCommaPrice"])
+        self.assertTrue(res["errBadDate"])
+        self.assertTrue(res["errBrokenJson"])
+        self.assertEqual(res["zeroPriceVal"], 0)
 
 
 if __name__ == "__main__":

@@ -13,6 +13,7 @@ import json
 import math
 import os
 import platform
+import re
 import stat
 import subprocess
 import sys
@@ -31,6 +32,7 @@ if ROOT_DIR not in sys.path:
 from scripts.bid_protest_analyzer import BidProtestAnalyzer
 from scripts.corpus_indexer import (
     DEFAULT_DATA_DIR,
+    SUPPORTED_EXTENSIONS,
     configure_safe_stdio,
     derive_short_name,
     parse_dollar_amount,
@@ -111,6 +113,19 @@ def detect_host_system_theme() -> str:
         return "light"
 
 
+_STRICT_PRICE_RE = re.compile(
+    r"^\$?\s*(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?\s*(?:million|billion|m|b|k)?$",
+    re.IGNORECASE,
+)
+_STRICT_DATE_RE = re.compile(
+    r"^(?:20\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])|"
+    r"(?:0?[1-9]|1[0-2])/(?:0?[1-9]|[12]\d|3[01])/20\d{2}|"
+    r"(?:January|February|March|April|May|June|July|August|September|October|November|December|"
+    r"Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\.?\s+\d{1,2},?\s+20\d{2})$",
+    re.IGNORECASE,
+)
+
+
 def _parse_override_price(raw: Any, field_name: str) -> Optional[float]:
     if raw is None:
         return None
@@ -118,20 +133,33 @@ def _parse_override_price(raw: Any, field_name: str) -> Optional[float]:
         if not math.isfinite(raw) or raw < 0:
             raise ValueError(f"{field_name} must be a finite non-negative number")
         return float(raw)
-    text = str(raw).strip()
+    if not isinstance(raw, str):
+        raise ValueError(f"{field_name} must be a string or finite non-negative number")
+    text = raw.strip()
     if not text:
         return None
     if text.startswith("-"):
         raise ValueError(f"{field_name} must be non-negative")
+    if not _STRICT_PRICE_RE.fullmatch(text):
+        raise ValueError(f"Invalid currency value for {field_name}: {raw!r}")
     parsed = parse_dollar_amount(text if "$" in text else f"${text}")
     if parsed is None:
         raise ValueError(f"Invalid currency value for {field_name}: {raw!r}")
     return parsed
 
 
+def _optional_override_str(overrides: Dict[str, Any], key: str) -> str:
+    raw = overrides.get(key)
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ValueError(f"Override '{key}' must be a string")
+    return raw.strip()
+
+
 def _apply_ui_overrides(procurement_index: Dict[str, Any], overrides: Dict[str, Any]) -> None:
     """Applies validated UI metadata overrides onto an extracted procurement index."""
-    sol_id = str(overrides.get("solicitation_id") or "").strip()
+    sol_id = _optional_override_str(overrides, "solicitation_id")
     if sol_id:
         procurement_index["solicitation_id"] = sol_id
 
@@ -140,7 +168,7 @@ def _apply_ui_overrides(procurement_index: Dict[str, Any], overrides: Dict[str, 
     awd = offerors.setdefault("awardee", {"name": "Awardee Offeror", "short_name": "Awardee"})
 
     for role_key, party in (("protester", prot), ("awardee", awd)):
-        name_val = str(overrides.get(f"{role_key}_name") or "").strip()
+        name_val = _optional_override_str(overrides, f"{role_key}_name")
         if name_val:
             party["name"] = name_val
             party["short_name"] = derive_short_name(name_val)
@@ -148,11 +176,11 @@ def _apply_ui_overrides(procurement_index: Dict[str, Any], overrides: Dict[str, 
         if price_val is not None:
             party["evaluated_price"] = price_val
 
-    raw_deb_end = overrides.get("debriefing_concluded")
-    if raw_deb_end is not None and str(raw_deb_end).strip():
-        iso_end = parse_flexible_date(str(raw_deb_end).strip())
+    deb_end_text = _optional_override_str(overrides, "debriefing_concluded")
+    if deb_end_text:
+        iso_end = parse_flexible_date(deb_end_text) if _STRICT_DATE_RE.fullmatch(deb_end_text) else None
         if not iso_end:
-            raise ValueError(f"Invalid date for debriefing_concluded: {raw_deb_end!r}")
+            raise ValueError(f"Invalid date for debriefing_concluded: {deb_end_text!r}")
         deb = procurement_index.setdefault("debriefing", {})
         tl = procurement_index.setdefault("timeline", {})
         deb["answers_delivered"] = iso_end
@@ -253,6 +281,8 @@ def atomic_write_text(output_path: str, content: str) -> None:
             tmp_path = tf.name
             tf.write(content)
             tf.flush()
+        if os.name != "nt":
+            os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, abs_out)
     except Exception:
         if tmp_path:
@@ -273,11 +303,13 @@ def _snapshot_corpus_state(
     data_dir: Optional[str],
     file_paths: Optional[List[str]],
     extra_paths: Tuple[Optional[str], ...],
+    exclude_paths: Tuple[Optional[str], ...] = (),
 ) -> Tuple[float, int, int]:
     """Returns (max_mtime, file_count, total_size) across corpus, override, and template inputs."""
     latest = 0.0
     file_count = 0
     total_size = 0
+    excluded = {os.path.normcase(os.path.abspath(p)) for p in exclude_paths if p}
 
     def _record_stat(st: os.stat_result) -> None:
         nonlocal latest, file_count, total_size
@@ -286,6 +318,8 @@ def _snapshot_corpus_state(
         total_size += st.st_size
 
     def _record_file(path: str) -> None:
+        if os.path.normcase(os.path.abspath(path)) in excluded:
+            return
         try:
             st = os.stat(path)
         except OSError:
@@ -296,6 +330,8 @@ def _snapshot_corpus_state(
     def _record_path(path: Optional[str]) -> None:
         if not path:
             return
+        if os.path.normcase(os.path.abspath(path)) in excluded:
+            return
         try:
             st = os.stat(path)
         except OSError:
@@ -305,7 +341,8 @@ def _snapshot_corpus_state(
         elif stat.S_ISDIR(st.st_mode):
             for root, _, files in os.walk(path):
                 for fn in files:
-                    _record_file(os.path.join(root, fn))
+                    if fn.lower().endswith(SUPPORTED_EXTENSIONS):
+                        _record_file(os.path.join(root, fn))
 
     _record_path(data_dir)
     for fp in file_paths or []:
@@ -397,27 +434,36 @@ def create_dashboard_server(
 
     stop_event = threading.Event()
     render_lock = threading.Lock()
+    theme_lock = threading.Lock()
     theme_cache: Dict[str, Any] = {"value": None, "ts": 0.0}
     html_cache: Dict[str, Any] = {"key": None, "body": None}
 
     def _get_cached_theme() -> str:
-        now = time.monotonic()
-        if theme_cache["value"] is None or (now - theme_cache["ts"]) > _SERVER_THEME_TTL_SECS:
-            theme_cache["value"] = detect_host_system_theme()
-            theme_cache["ts"] = now
-        return theme_cache["value"]
+        with theme_lock:
+            now = time.monotonic()
+            if theme_cache["value"] is None or (now - theme_cache["ts"]) > _SERVER_THEME_TTL_SECS:
+                theme_cache["value"] = detect_host_system_theme()
+                theme_cache["ts"] = now
+            return theme_cache["value"]
 
     def _get_rendered_html_bytes() -> bytes:
         with render_lock:
-            snap = _snapshot_corpus_state(data_dir, file_paths, (grounds_json, index_json, TEMPLATE_PATH))
-            if html_cache["body"] is not None and html_cache["key"] == snap and os.path.isfile(dashboard_path):
+            snap = _snapshot_corpus_state(
+                data_dir,
+                file_paths,
+                (grounds_json, index_json, TEMPLATE_PATH),
+                exclude_paths=(dashboard_path,),
+            )
+            theme = _get_cached_theme()
+            cache_key = (snap, theme)
+            if html_cache["body"] is not None and html_cache["key"] == cache_key and os.path.isfile(dashboard_path):
                 return html_cache["body"]
             html_text = render_dashboard_html(
-                data_dir, file_paths, grounds_json, index_json, system_theme=_get_cached_theme()
+                data_dir, file_paths, grounds_json, index_json, system_theme=theme
             )
             atomic_write_text(dashboard_path, html_text)
             body = html_text.encode("utf-8")
-            html_cache["key"] = snap
+            html_cache["key"] = cache_key
             html_cache["body"] = body
             return body
 
@@ -426,7 +472,7 @@ def create_dashboard_server(
             return
 
         def _send_json(self, status: int, body_obj: Any) -> None:
-            out = json.dumps(body_obj, ensure_ascii=True).encode("utf-8")
+            out = json.dumps(body_obj, ensure_ascii=True, allow_nan=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(out)))
@@ -451,18 +497,27 @@ def create_dashboard_server(
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "keep-alive")
             self.end_headers()
-            last_seen = _snapshot_corpus_state(data_dir, file_paths, (grounds_json, index_json))
+            last_seen = _snapshot_corpus_state(
+                data_dir, file_paths, (grounds_json, index_json), exclude_paths=(dashboard_path,)
+            )
             try:
                 while not stop_event.is_set():
                     if stop_event.wait(1.5):
                         break
-                    cur = _snapshot_corpus_state(data_dir, file_paths, (grounds_json, index_json))
+                    cur = _snapshot_corpus_state(
+                        data_dir, file_paths, (grounds_json, index_json), exclude_paths=(dashboard_path,)
+                    )
                     if cur != last_seen:
+                        try:
+                            payload = compute_dashboard_payload(
+                                data_dir, file_paths, grounds_json, index_json, system_theme=_get_cached_theme()
+                            )
+                            msg = f"event: audit_update\ndata: {json.dumps(payload, ensure_ascii=True, allow_nan=False)}\n\n"
+                        except (ValueError, OSError):
+                            self.wfile.write(b": keepalive\n\n")
+                            self.wfile.flush()
+                            continue
                         last_seen = cur
-                        payload = compute_dashboard_payload(
-                            data_dir, file_paths, grounds_json, index_json, system_theme=_get_cached_theme()
-                        )
-                        msg = f"event: audit_update\ndata: {json.dumps(payload, ensure_ascii=True)}\n\n"
                         self.wfile.write(msg.encode("utf-8"))
                         self.wfile.flush()
                     else:
@@ -501,7 +556,7 @@ def create_dashboard_server(
                 self._send_json(413, {"error": f"Request body exceeds {MAX_ANALYZE_BODY_BYTES} bytes limit"})
                 return
 
-            raw = self.rfile.read(length).decode("utf-8", errors="replace")
+            raw = self.rfile.read(length).decode("utf-8-sig", errors="replace")
             try:
                 docs_map, role_overrides, overrides = _parse_analyze_payload(raw)
                 payload = compute_dashboard_payload(

@@ -245,6 +245,10 @@ def _get_pdf_reader_cls() -> Any:
     return _PDF_READER_CLS
 
 
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"Invalid JSON numeric constant: {token}")
+
+
 def _extract_pdf_stdlib_streams(filepath: str) -> str:
     with open(filepath, "rb") as f:
         raw_pdf_bytes = f.read()
@@ -264,7 +268,7 @@ def _extract_pdf_stdlib_streams(filepath: str) -> str:
             if cleaned.strip():
                 extracted_chunks.append(cleaned)
         for tj_arr in _PDF_TJ_ARR_RE.findall(txt):
-            parts = _PDF_LIT_RE.findall(tj_arr)
+            parts = [_PDF_UNESCAPE_RE.sub(r"\1", p) for p in _PDF_LIT_RE.findall(tj_arr)]
             if parts:
                 extracted_chunks.append("".join(parts))
     return "\n".join(extracted_chunks)
@@ -275,8 +279,9 @@ def extract_text_from_pdf(filepath: str) -> str:
     reader_cls = _get_pdf_reader_cls()
     if reader_cls is not None:
         try:
-            reader = reader_cls(filepath)
-            pages = [page.extract_text() or "" for page in reader.pages]
+            with open(filepath, "rb") as pdf_fh:
+                reader = reader_cls(pdf_fh)
+                pages = [page.extract_text() or "" for page in reader.pages]
             joined = "\n".join(p for p in pages if p.strip())
             if joined.strip():
                 return joined
@@ -447,7 +452,7 @@ def discover_corpus_files(
     seen_abs: set = set()
 
     def _add(display_name: str, full_path: str) -> None:
-        abs_p = os.path.abspath(full_path)
+        abs_p = os.path.normcase(os.path.abspath(full_path))
         if abs_p in seen_abs:
             return
         seen_abs.add(abs_p)
@@ -469,6 +474,8 @@ def discover_corpus_files(
                     if filename.lower().endswith(SUPPORTED_EXTENSIONS):
                         full = os.path.join(root, filename)
                         _add(os.path.relpath(full, path), full)
+        else:
+            raise ValueError(f"Unsupported non-regular path: {path!r}")
 
     if data_dir is not None:
         if not str(data_dir).strip():
@@ -509,12 +516,12 @@ def discover_corpus_files(
             else:
                 parent = os.path.basename(os.path.dirname(abs_p))
                 out_name = f"{parent}/{name}" if parent else name
-            if out_name in used_names:
-                stem, ext = os.path.splitext(out_name)
-                suffix = 2
-                while f"{stem}_{suffix}{ext}" in used_names:
-                    suffix += 1
-                out_name = f"{stem}_{suffix}{ext}"
+        if out_name in used_names:
+            stem, ext = os.path.splitext(out_name)
+            suffix = 2
+            while f"{stem}_{suffix}{ext}" in used_names:
+                suffix += 1
+            out_name = f"{stem}_{suffix}{ext}"
         used_names.add(out_name)
         resolved.append((out_name, full_path))
 
@@ -547,24 +554,31 @@ class ProcurementCorpusIndexer:
         self.structured_overrides: Dict[str, Any] = {}
         self.metadata: Dict[str, Any] = {}
 
-    def _ingest_json_override(self, display_name: str, text: str) -> None:
+    def _ingest_json_override(self, display_name: str, text: str, target_overrides: Dict[str, Any]) -> None:
         try:
-            parsed_json = json.loads(text)
+            parsed_json = json.loads(text, parse_constant=_reject_json_constant)
         except json.JSONDecodeError as exc:
             raise ValueError(f"Malformed JSON file '{display_name}': {exc}") from exc
         if isinstance(parsed_json, dict) and ("solicitation_id" in parsed_json or "offerors" in parsed_json):
-            self.structured_overrides.update(parsed_json)
+            target_overrides.update(parsed_json)
         elif isinstance(parsed_json, list) and parsed_json and isinstance(parsed_json[0], dict) and "count_id" in parsed_json[0]:
-            self.structured_overrides["prebuilt_grounds"] = parsed_json
+            target_overrides["prebuilt_grounds"] = parsed_json
 
     def load_documents(self) -> Dict[str, str]:
         """Loads all supported documents from directory and/or explicit file paths."""
         loaded = load_corpus_documents(self.data_dir, self.file_paths)
+        new_docs: Dict[str, str] = {}
+        new_roles: Dict[str, Tuple[str, str]] = {}
+        new_overrides: Dict[str, Any] = {}
         for display_name, text in loaded.items():
             if display_name.lower().endswith(".json"):
-                self._ingest_json_override(display_name, text)
-            self.documents[display_name] = text
-            self.doc_roles[display_name] = classify_document(display_name, text)
+                self._ingest_json_override(display_name, text, new_overrides)
+            new_docs[display_name] = text
+            new_roles[display_name] = classify_document(display_name, text)
+        self.documents = new_docs
+        self.doc_roles = new_roles
+        self.structured_overrides = new_overrides
+        self.metadata = {}
         return self.documents
 
     def load_from_memory(
@@ -573,22 +587,26 @@ class ProcurementCorpusIndexer:
         role_overrides: Optional[Dict[str, str]] = None,
     ) -> Dict[str, str]:
         """Allows direct in-memory document dictionary loading (used by API / tests)."""
-        self.documents = {}
-        self.doc_roles = {}
-        self.structured_overrides = {}
         roles_in = role_overrides or {}
         has_non_readme = any(not os.path.basename(name).lower().startswith("readme") for name in docs_map)
+        new_docs: Dict[str, str] = {}
+        new_roles: Dict[str, Tuple[str, str]] = {}
+        new_overrides: Dict[str, Any] = {}
         for name, text in docs_map.items():
             if has_non_readme and os.path.basename(name).lower().startswith("readme"):
                 continue
             if name.lower().endswith(".json"):
-                self._ingest_json_override(name, text)
-            self.documents[name] = text
+                self._ingest_json_override(name, text, new_overrides)
+            new_docs[name] = text
             manual_role = roles_in.get(name)
             if manual_role and manual_role != "auto":
-                self.doc_roles[name] = (manual_role, ROLE_LABELS.get(manual_role, "Procurement Record"))
+                new_roles[name] = (manual_role, ROLE_LABELS.get(manual_role, "Procurement Record"))
             else:
-                self.doc_roles[name] = classify_document(name, text)
+                new_roles[name] = classify_document(name, text)
+        self.documents = new_docs
+        self.doc_roles = new_roles
+        self.structured_overrides = new_overrides
+        self.metadata = {}
         return self.documents
 
     def _docs_by_role(self, *roles: str) -> List[Tuple[str, str]]:
@@ -917,12 +935,20 @@ class ProcurementCorpusIndexer:
 
         if a_price is None:
             for src in (ssdd_text, debrief_text):
-                m_awd_p = re.search(r"amount\s+of\s+(\$[0-9,]+(?:\.[0-9]+)?)", src, re.IGNORECASE)
+                m_awd_p = re.search(
+                    r"amount\s+of\s+(\$\s*[0-9,]+(?:\.[0-9]+)?(?:\s*(?:million|billion|m|b|k)\b)?)",
+                    src,
+                    re.IGNORECASE,
+                )
                 if m_awd_p:
                     a_price = parse_dollar_amount(m_awd_p.group(1))
                     break
         if p_price is None:
-            m_prot_p = re.search(r"Evaluated\s+Price[^:\n]*:\s*(\$[0-9,]+(?:\.[0-9]+)?)", debrief_text, re.IGNORECASE)
+            m_prot_p = re.search(
+                r"Evaluated\s+Price[^:\n]*:\s*(\$\s*[0-9,]+(?:\.[0-9]+)?(?:\s*(?:million|billion|m|b|k)\b)?)",
+                debrief_text,
+                re.IGNORECASE,
+            )
             if m_prot_p:
                 p_price = parse_dollar_amount(m_prot_p.group(1))
 
@@ -1040,8 +1066,12 @@ class ProcurementCorpusIndexer:
             return False
         a_low = a.lower()
         b_low = b.lower()
-        ta = a_low.split()[0].strip(",.*")
-        tb = b_low.split()[0].strip(",.*")
+        a_parts = a_low.split()
+        b_parts = b_low.split()
+        if not a_parts or not b_parts:
+            return False
+        ta = a_parts[0].strip(",.*")
+        tb = b_parts[0].strip(",.*")
         return bool(ta and tb and (ta == tb or ta in b_low or tb in a_low))
 
     @staticmethod
@@ -1054,8 +1084,10 @@ class ProcurementCorpusIndexer:
     def _extract_ratings_from_prose(
         self, text: str, p_name: str, a_name: str, p_ratings: Dict[str, str], a_ratings: Dict[str, str]
     ) -> None:
-        p_short = p_name.split()[0].lower()
-        a_short = a_name.split()[0].lower()
+        p_parts = p_name.split()
+        a_parts = a_name.split()
+        p_short = p_parts[0].lower() if p_parts else ""
+        a_short = a_parts[0].lower() if a_parts else ""
         for line in text.splitlines():
             clean_l = line.replace("*", "")
             fm = re.search(r"Factor\s*(\d+)\)?\s*[:\u2013\-]\s*(?:Rating:\s*)?([A-Za-z\s()]+)", clean_l, re.IGNORECASE)
@@ -1064,20 +1096,25 @@ class ProcurementCorpusIndexer:
             fid = f"Factor {fm.group(1)}"
             val = fm.group(2).split("(")[0].strip() if "Evaluated Price" in fm.group(2) else fm.group(2).strip()
             clean_low = clean_l.lower()
-            if p_short in clean_low and fid not in p_ratings:
+            if p_short and p_short in clean_low and fid not in p_ratings:
                 p_ratings[fid] = val
-            elif a_short in clean_low and fid not in a_ratings:
+            elif a_short and a_short in clean_low and fid not in a_ratings:
                 a_ratings[fid] = val
 
     def _extract_offeror_findings(self, tet_text: str, party_name: str) -> Tuple[List[str], List[str]]:
         strengths: List[str] = []
         weaknesses: List[str] = []
-        short = party_name.split()[0]
+        parts = party_name.split()
+        short = parts[0] if parts else ""
         # Isolate party section in TET report if structured by headings
-        section_match = re.search(
-            rf"##\s*\d*\.?\s*Detailed Findings:\s*[^\n]*{re.escape(short)}[^\n]*([\s\S]*?)(?=\n##\s|\Z)",
-            tet_text,
-            re.IGNORECASE,
+        section_match = (
+            re.search(
+                rf"##\s*\d*\.?\s*Detailed Findings:\s*[^\n]*{re.escape(short)}[^\n]*([\s\S]*?)(?=\n##\s|\Z)",
+                tet_text,
+                re.IGNORECASE,
+            )
+            if short
+            else None
         )
         scope = section_match.group(1) if section_match else tet_text
         current_factor = "Factor 1"
@@ -1204,6 +1241,24 @@ class ProcurementCorpusIndexer:
             p_sla = pm.get("sla_pct")
             a_sla = am.get("sla_pct")
             breach = a_sla is not None and a_sla < req_sla
+            if a_sla is not None and breach:
+                if req_sla < 100.0:
+                    downtime_ratio = max(0.0, 100.0 - a_sla) / max(1e-9, 100.0 - req_sla)
+                    ratio_txt = (
+                        f"{downtime_ratio:.0f}x"
+                        if abs(downtime_ratio - round(downtime_ratio)) < 0.05
+                        else f"{downtime_ratio:.1f}x"
+                    )
+                    sla_variance = f"{(a_sla - req_sla):+.2f}% ({ratio_txt} downtime)"
+                else:
+                    sla_variance = f"{(a_sla - req_sla):+.2f}%"
+            else:
+                sla_variance = "Nominal"
+            sla_cite_pat = (
+                rf"{re.escape(f'{a_sla:.2f}%')}|{re.escape(f'{req_sla:.2f}%')}|SLA|uptime"
+                if a_sla is not None
+                else rf"{re.escape(f'{req_sla:.2f}%')}|SLA|uptime"
+            )
             rows.append({
                 "id": "CMP-01",
                 "factor": "Factor 1",
@@ -1213,11 +1268,11 @@ class ProcurementCorpusIndexer:
                 "threshold": f">= {req_sla:.2f}%",
                 "protester_value": f"{p_sla:.3f}%" if p_sla is not None else "Compliant",
                 "awardee_value": f"{a_sla:.2f}%" if a_sla is not None else "N/A",
-                "variance": f"{(a_sla - req_sla):+.2f}% (5x downtime)" if (a_sla is not None and breach) else "Nominal",
+                "variance": sla_variance,
                 "tet_disposition": "Waived Mandatory Minimum" if breach else "Verified",
                 "status": "CRITICAL" if breach else "PASS",
                 "category_code": "GR-03" if breach else "NOMINAL",
-                "source_cite": find_line_citation(self.documents, r"99\.95%|99\.99%", tet_files + rfp_files),
+                "source_cite": find_line_citation(self.documents, sla_cite_pat, tet_files + rfp_files),
             })
 
         # 2. Disaster Recovery RTO Row
@@ -1277,7 +1332,7 @@ class ProcurementCorpusIndexer:
         for idx in range(max(len(p_staff), len(a_staff))):
             protester_staff = p_staff[idx] if idx < len(p_staff) else {}
             awardee_staff = a_staff[idx] if idx < len(a_staff) else {}
-            role_label = protester_staff.get("role") or awardee_staff.get("role") or f"Key Personnel #{idx + 1}"
+            role_label = (protester_staff.get("role") or awardee_staff.get("role") or f"Key Personnel #{idx + 1}").strip() or f"Key Personnel #{idx + 1}"
             min_yr = req_years[idx] if idx < len(req_years) else 5.0
             role_first_word = role_label.split()[0].lower()
             for mm in factor_2_mands:
@@ -1288,8 +1343,10 @@ class ProcurementCorpusIndexer:
                         break
             p_yr = protester_staff.get("years")
             a_yr = awardee_staff.get("years")
-            p_surname = protester_staff.get("candidate", "Staff").split(",")[0].split()[-1]
-            a_surname = awardee_staff.get("candidate", "Staff").split(",")[0].split()[-1]
+            p_name_tokens = str(protester_staff.get("candidate") or "").split(",")[0].split()
+            a_name_tokens = str(awardee_staff.get("candidate") or "").split(",")[0].split()
+            p_surname = p_name_tokens[-1] if p_name_tokens else "Staff"
+            a_surname = a_name_tokens[-1] if a_name_tokens else "Staff"
             cert_breach = bool(awardee_staff.get("lacks_mandatory_certs"))
             yr_breach = a_yr is not None and a_yr < min_yr
             is_crit = idx == 0 and (yr_breach or cert_breach)
@@ -1328,13 +1385,22 @@ class ProcurementCorpusIndexer:
             ar = a_refs[r_idx] if r_idx < len(a_refs) else {}
             pv = pr.get("value")
             av = ar.get("value")
-            breach = av is not None and (av < pp_thresh or ar.get("non_relevant"))
+            non_rel = bool(ar.get("non_relevant"))
+            breach = (av is not None and av < pp_thresh) or non_rel
             if breach and r_idx == 0:
                 pp_status = "CRITICAL"
             elif breach:
                 pp_status = "WARNING"
             else:
                 pp_status = "PASS"
+            if av is not None and av > 0 and av < pp_thresh:
+                pp_variance = f"{format_compact_currency(av - pp_thresh)} ({pp_thresh / av:.1f}x smaller)"
+            elif av is not None and av < pp_thresh:
+                pp_variance = format_compact_currency(av - pp_thresh)
+            elif breach:
+                pp_variance = "Non-Relevant Scope"
+            else:
+                pp_variance = "Relevant"
             rows.append({
                 "id": f"CMP-PP{r_idx + 1}",
                 "factor": "Factor 3",
@@ -1342,9 +1408,9 @@ class ProcurementCorpusIndexer:
                 "clause_ref": "RFP L.5 / M.1",
                 "weight_rank": 3,
                 "threshold": f">= {format_compact_currency(pp_thresh)}",
-                "protester_value": format_compact_currency(pv) if pv else "Relevant",
-                "awardee_value": format_compact_currency(av) if av else "N/A",
-                "variance": f"{format_compact_currency(av - pp_thresh)} ({pp_thresh / av:.1f}x smaller)" if (av and breach) else "Relevant",
+                "protester_value": format_compact_currency(pv) if pv is not None else "Relevant",
+                "awardee_value": format_compact_currency(av) if av is not None else "N/A",
+                "variance": pp_variance,
                 "tet_disposition": "Rated Satisfactory Despite Non-Relevance" if breach else "Verified",
                 "status": pp_status,
                 "category_code": "GR-04" if breach else "NOMINAL",
@@ -1399,6 +1465,8 @@ class ProcurementCorpusIndexer:
 
     def export_index(self, output_path: str) -> None:
         """Exports structured procurement index (excluding bulky raw document bodies if compact)."""
+        if not output_path or not str(output_path).strip():
+            raise ValueError("--output must be a non-empty file path")
         if not self.metadata:
             self.extract_evaluation_matrix()
         export_copy = dict(self.metadata)

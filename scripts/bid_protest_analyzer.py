@@ -10,6 +10,7 @@ supports structured JSON overrides, and emits Master Reports and JSON payloads.
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -25,12 +26,14 @@ if ROOT_DIR not in sys.path:
 
 from scripts.corpus_indexer import (
     ProcurementCorpusIndexer,
+    _reject_json_constant,
     configure_safe_stdio,
     extract_past_perf_threshold,
     extract_sla_threshold,
     find_line_citation,
     format_compact_currency,
     format_currency,
+    parse_flexible_date,
     resolve_cli_data_dir,
 )
 
@@ -125,7 +128,7 @@ def _load_json_override(path: str, flag_name: str, expected_type: type, type_lab
         raise FileNotFoundError(f"{flag_name} file not found: {path!r}")
     try:
         with open(path, "r", encoding="utf-8-sig") as f:
-            parsed = json.load(f)
+            parsed = json.load(f, parse_constant=_reject_json_constant)
     except (FileNotFoundError, IsADirectoryError) as exc:
         raise FileNotFoundError(f"{flag_name} file not found: {path!r}") from exc
     if not isinstance(parsed, expected_type):
@@ -165,8 +168,14 @@ class TimelinessCalculator:
                 "is_timely": False,
             }
         fmt = "%Y-%m-%d"
-        start_str = debriefing_date_str or answers_delivered_str
-        end_str = answers_delivered_str or start_str
+        start_raw = debriefing_date_str or answers_delivered_str
+        end_raw = answers_delivered_str or start_raw
+        if not isinstance(start_raw, str) or not isinstance(end_raw, str):
+            raise ValueError("Debriefing dates must be valid date strings")
+        start_str = parse_flexible_date(start_raw.strip())
+        end_str = parse_flexible_date(end_raw.strip())
+        if not start_str or not end_str:
+            raise ValueError(f"Invalid debriefing date: {start_raw!r} / {end_raw!r}")
         debrief_start = datetime.strptime(start_str, fmt)
         debrief_concluded = datetime.strptime(end_str, fmt)
 
@@ -239,13 +248,53 @@ class BidProtestAnalyzer:
         self._investigated: bool = False
 
     def _validate_procurement_index(self) -> None:
-        offerors = self.procurement_index.get("offerors")
+        idx = self.procurement_index
+        offerors = idx.get("offerors")
         if not isinstance(offerors, dict):
             raise ValueError("procurement_index 'offerors' must be a JSON object")
         for role in ("protester", "awardee"):
             party = offerors.get(role)
-            if not isinstance(party, dict) or not isinstance(party.get("name"), str):
-                raise ValueError(f"procurement_index offerors.{role} must be a JSON object with string 'name'")
+            if not isinstance(party, dict) or not isinstance(party.get("name"), str) or not party["name"].strip():
+                raise ValueError(f"procurement_index offerors.{role} must be a JSON object with non-empty string 'name'")
+            price = party.get("evaluated_price")
+            if price is not None:
+                if isinstance(price, bool) or not isinstance(price, (int, float)) or not math.isfinite(price) or price < 0:
+                    raise ValueError(f"procurement_index offerors.{role}.evaluated_price must be a finite non-negative number")
+            for sub_key in ("factor_ratings", "metrics"):
+                sub_val = party.get(sub_key)
+                if sub_val is not None and not isinstance(sub_val, dict):
+                    raise ValueError(f"procurement_index offerors.{role}.{sub_key} must be a JSON object")
+
+        factors = idx.get("factors")
+        if factors is not None:
+            if not isinstance(factors, list):
+                raise ValueError("procurement_index 'factors' must be a JSON array")
+            for f_i, factor in enumerate(factors):
+                if (
+                    not isinstance(factor, dict)
+                    or not isinstance(factor.get("id"), str)
+                    or not factor["id"].strip()
+                    or not isinstance(factor.get("name"), str)
+                    or not factor["name"].strip()
+                ):
+                    raise ValueError(f"procurement_index factors[{f_i}] must be a JSON object with non-empty string 'id' and 'name'")
+
+        for str_key in ("evaluation_basis", "non_price_vs_price_weight"):
+            val = idx.get(str_key)
+            if val is not None and not isinstance(val, str):
+                raise ValueError(f"procurement_index '{str_key}' must be a string")
+
+        for dict_key in ("debriefing", "timeline"):
+            val = idx.get(dict_key)
+            if val is not None and not isinstance(val, dict):
+                raise ValueError(f"procurement_index '{dict_key}' must be a JSON object")
+
+        deb = idx.get("debriefing") or {}
+        for d_key in ("received_date", "answers_delivered"):
+            raw_d = deb.get(d_key)
+            if raw_d is not None and raw_d != "":
+                if not isinstance(raw_d, str) or not parse_flexible_date(raw_d.strip()):
+                    raise ValueError(f"procurement_index debriefing.{d_key} must be a valid date string, got {raw_d!r}")
 
     def _apply_index_override(self) -> None:
         if self.index_override_path is not None:
@@ -257,6 +306,9 @@ class BidProtestAnalyzer:
 
     def load_corpus(self) -> None:
         """Loads and indexes all supported procurement files in data_dir / file_paths."""
+        self.grounds = []
+        self.taxonomy_audit = []
+        self._investigated = False
         self.corpus_files = self.indexer.load_documents()
         self.procurement_index = self.indexer.extract_evaluation_matrix()
         self._apply_index_override()
@@ -267,6 +319,9 @@ class BidProtestAnalyzer:
         role_overrides: Optional[Dict[str, str]] = None,
     ) -> None:
         """Loads and indexes an in-memory document dictionary (used by API / tests)."""
+        self.grounds = []
+        self.taxonomy_audit = []
+        self._investigated = False
         self.corpus_files = self.indexer.load_from_memory(docs_map, role_overrides=role_overrides)
         self.procurement_index = self.indexer.extract_evaluation_matrix()
         self._apply_index_override()
@@ -324,7 +379,7 @@ class BidProtestAnalyzer:
         idx = self.procurement_index
         prot = idx["offerors"]["protester"]
         awd = idx["offerors"]["awardee"]
-        factors = idx.get("factors", [])
+        factors = idx.get("factors") or []
         files_by_role: Dict[str, List[str]] = defaultdict(list)
         for fname, role_info in self.indexer.doc_roles.items():
             files_by_role[role_info[0]].append(fname)
@@ -378,7 +433,7 @@ class BidProtestAnalyzer:
         if not has_unstated_signal:
             return
 
-        p_f1_rating = prot.get("factor_ratings", {}).get("Factor 1", "Acceptable")
+        p_f1_rating = (prot.get("factor_ratings") or {}).get("Factor 1", "Acceptable")
         elevated_m = re.search(r"reduced\s+[^\n]*?from\s+([A-Za-z]+)\s+to\s+([A-Za-z]+)", tet_text, re.IGNORECASE)
         from_rating = elevated_m.group(1) if elevated_m else "Outstanding"
         to_rating = elevated_m.group(2) if elevated_m else p_f1_rating
@@ -425,10 +480,10 @@ class BidProtestAnalyzer:
         tet_text = ctx["tet_text"]
         files_by_role = ctx["files_by_role"]
 
-        a_staff = awd.get("metrics", {}).get("personnel", [])
-        f2_obj = next((f for f in factors if f["weight_rank"] == 2), {})
+        a_staff = (awd.get("metrics") or {}).get("personnel", [])
+        f2_obj = next((f for f in factors if f.get("weight_rank") == 2), {})
         f2_mands = f2_obj.get("mandatory_minimums", [])
-        lead_staff = a_staff[0] if a_staff else None
+        lead_staff = a_staff[0] if (a_staff and isinstance(a_staff[0], dict)) else None
         min_lead_yrs_m = (
             re.search(r"(\d+)\s*years", f2_mands[0], re.IGNORECASE)
             if f2_mands
@@ -440,16 +495,22 @@ class BidProtestAnalyzer:
         if not ((lead_staff and min_lead_yrs and lead_staff.get("years") is not None and lead_staff["years"] < min_lead_yrs) or staff_waiver_in_tet):
             return
 
-        cand_name = lead_staff["candidate"] if lead_staff else "Awardee Lead Candidate"
+        cand_name = str(lead_staff.get("candidate") or "").strip() if lead_staff else ""
+        if not cand_name:
+            cand_name = "Awardee Lead Candidate"
         cand_yrs = int(lead_staff["years"]) if (lead_staff and lead_staff.get("years") is not None) else 4
         req_yrs_int = int(min_lead_yrs) if min_lead_yrs else 10
-        role_title = lead_staff["role"] if lead_staff else "Lead Key Personnel"
-        a_f2_rating = awd.get("factor_ratings", {}).get("Factor 2", "Acceptable")
+        role_title = str(lead_staff.get("role") or "").strip() if lead_staff else ""
+        if not role_title:
+            role_title = "Lead Key Personnel"
+        a_f2_rating = (awd.get("factor_ratings") or {}).get("Factor 2", "Acceptable")
+        cand_tokens = cand_name.split()
+        cand_pat = re.escape(cand_tokens[-1]) if cand_tokens else r"Key Personnel"
         cites = [
             find_line_citation(self.corpus_files, r"L\.4|minimum of.*years", files_by_role["solicitation"]),
             find_line_citation(
                 self.corpus_files,
-                re.escape(cand_name.split()[-1]),
+                cand_pat,
                 files_by_role["awardee_proposal"] + files_by_role["tet_report"],
             ),
         ]
@@ -485,12 +546,12 @@ class BidProtestAnalyzer:
         awd = ctx["awd"]
         awd_short = ctx["awd_short"]
         files_by_role = ctx["files_by_role"]
-        a_sla = awd.get("metrics", {}).get("sla_pct")
+        a_sla = (awd.get("metrics") or {}).get("sla_pct")
         req_sla = extract_sla_threshold(ctx["rfp_text"])
         if a_sla is None or req_sla is None or a_sla >= req_sla:
             return
 
-        a_f1_rating = awd.get("factor_ratings", {}).get("Factor 1", "Good")
+        a_f1_rating = (awd.get("factor_ratings") or {}).get("Factor 1", "Good")
         cites = [
             find_line_citation(self.corpus_files, rf"{req_sla:.2f}%", files_by_role["solicitation"]),
             find_line_citation(
@@ -553,16 +614,16 @@ class BidProtestAnalyzer:
         awd_short = ctx["awd_short"]
         files_by_role = ctx["files_by_role"]
         pp_thresh = extract_past_perf_threshold(ctx["rfp_text"])
-        a_refs = awd.get("metrics", {}).get("references", [])
-        p_refs = prot.get("metrics", {}).get("references", [])
-        below_pp = [r for r in a_refs if (pp_thresh and r.get("value") and r["value"] < pp_thresh) or r.get("non_relevant")]
+        a_refs = (awd.get("metrics") or {}).get("references") or []
+        p_refs = (prot.get("metrics") or {}).get("references") or []
+        below_pp = [r for r in a_refs if (pp_thresh and r.get("value") is not None and r["value"] < pp_thresh) or r.get("non_relevant")]
         if not (below_pp or re.search(r"flawed\s+evaluation[^\n]*past\s+performance|commercial\s+web\s+hosting\s+demonstrates\s+general\s+competence", ctx["tet_text"], re.IGNORECASE)):
             return
 
-        ref_vals = ", ".join(format_compact_currency(r["value"]) for r in a_refs if r.get("value")) or "sub-threshold commercial contracts"
+        ref_vals = ", ".join(format_compact_currency(r["value"]) for r in a_refs if r.get("value") is not None) or "sub-threshold commercial contracts"
         thresh_str = format_currency(pp_thresh).replace(".00", "") if pp_thresh else "$50,000,000"
-        a_f3_rating = awd.get("factor_ratings", {}).get("Factor 3", "Satisfactory Confidence")
-        p_top_val = format_compact_currency(p_refs[0]["value"]) if (p_refs and p_refs[0].get("value")) else "incumbent"
+        a_f3_rating = (awd.get("factor_ratings") or {}).get("Factor 3", "Satisfactory Confidence")
+        p_top_val = format_compact_currency(p_refs[0]["value"]) if (p_refs and p_refs[0].get("value") is not None) else "incumbent"
         cites = [
             find_line_citation(self.corpus_files, r"L\.5|relevant", files_by_role["solicitation"]),
             find_line_citation(
@@ -604,8 +665,10 @@ class BidProtestAnalyzer:
         files_by_role = ctx["files_by_role"]
         p_price = prot.get("evaluated_price") or 0.0
         a_price = awd.get("evaluated_price") or 0.0
-        is_best_value = "best value" in idx.get("evaluation_basis", "").lower()
-        non_price_dominant = "more important than price" in idx.get("non_price_vs_price_weight", "").lower()
+        eval_basis = idx.get("evaluation_basis") or ""
+        weight_text = idx.get("non_price_vs_price_weight") or "non-price factors outweigh price"
+        is_best_value = "best value" in eval_basis.lower()
+        non_price_dominant = "more important than price" in weight_text.lower()
         has_tradeoff_flaw = bool(
             is_best_value
             and (
@@ -624,7 +687,7 @@ class BidProtestAnalyzer:
             category_code="GR-05",
             title="Defective Best Value Cost-Technical Tradeoff Decision (FAR 15.308)",
             factual_basis=(
-                f"Section M.1 expressly established that Non-Price Factors combined were '{idx['non_price_vs_price_weight'].lower()}.' "
+                f"Section M.1 expressly established that Non-Price Factors combined were '{weight_text.lower()}.' "
                 f"The SSA's Source Selection Decision Document mechanically relied on {awd_short}'s lower price "
                 f"({format_compact_currency(a_price)} vs. {format_compact_currency(p_price)}) and flawed underlying technical ratings "
                 f"without conducting a valid qualitative tradeoff explaining why {prot_short}'s non-price superiority ({ctx['f2_name']} and {ctx['f3_name']}) did not warrant the price delta."
@@ -723,16 +786,33 @@ class BidProtestAnalyzer:
             self.grounds = []
             for idx, item in enumerate(prebuilt):
                 if not isinstance(item, dict):
-                    raise ValueError(f"--grounds-json entry {idx} must be a JSON object, got {type(item).__name__}")
+                    raise ValueError(f"grounds entry {idx} must be a JSON object, got {type(item).__name__}")
                 missing = [k for k in _REQUIRED_GROUND_FIELDS if k not in item]
                 if missing:
-                    raise ValueError(f"--grounds-json entry {idx} missing required field(s): {', '.join(missing)}")
-                score = int(item.get("viability_score", 90))
+                    raise ValueError(f"grounds entry {idx} missing required field(s): {', '.join(missing)}")
+                for field_name in _REQUIRED_GROUND_FIELDS:
+                    if not isinstance(item[field_name], str):
+                        raise ValueError(f"grounds entry {idx} field '{field_name}' must be a string")
+                raw_score = item.get("viability_score", 90)
+                if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)) or not math.isfinite(raw_score):
+                    raise ValueError(f"grounds entry {idx} 'viability_score' must be a number between 0 and 100")
+                score = int(raw_score)
+                if not (0 <= score <= 100):
+                    raise ValueError(f"grounds entry {idx} 'viability_score' must be between 0 and 100, got {score}")
+                raw_count_id = item.get("count_id")
+                if raw_count_id is not None and (not isinstance(raw_count_id, str) or not raw_count_id.strip()):
+                    raise ValueError(f"grounds entry {idx} 'count_id' must be a non-empty string")
+                raw_factor = item.get("target_factor")
+                if raw_factor is not None and not isinstance(raw_factor, str):
+                    raise ValueError(f"grounds entry {idx} 'target_factor' must be a string")
+                raw_cites = item.get("source_citations")
+                if raw_cites is not None and (not isinstance(raw_cites, list) or not all(isinstance(c, str) for c in raw_cites)):
+                    raise ValueError(f"grounds entry {idx} 'source_citations' must be a list of strings")
                 if score < MIN_VIABILITY_THRESHOLD:
                     continue
                 self.grounds.append(
                     ProtestGround(
-                        count_id=item.get("count_id", self._next_count_id()),
+                        count_id=raw_count_id.strip() if raw_count_id else self._next_count_id(),
                         title=item["title"],
                         category_code=item["category_code"],
                         far_citation=item["far_citation"],
@@ -742,8 +822,8 @@ class BidProtestAnalyzer:
                         prejudice_analysis=item["prejudice_analysis"],
                         agency_defense_rebuttal=item["agency_defense_rebuttal"],
                         viability_score=score,
-                        target_factor=item.get("target_factor", "Factor 1"),
-                        source_citations=item.get("source_citations", []),
+                        target_factor=raw_factor or "Factor 1",
+                        source_citations=list(raw_cites) if raw_cites is not None else [],
                     )
                 )
             self._investigated = True
@@ -791,7 +871,7 @@ class BidProtestAnalyzer:
     def get_deadlines(self) -> Dict[str, Any]:
         if not self.procurement_index:
             self.load_corpus()
-        deb = self.procurement_index.get("debriefing", {})
+        deb = self.procurement_index.get("debriefing") or {}
         recv = deb.get("received_date") or None
         ans = deb.get("answers_delivered") or None
         return TimelinessCalculator.calculate_deadlines(recv, ans)
@@ -839,7 +919,7 @@ class BidProtestAnalyzer:
             "|---|---|---|---|---|",
         ]
 
-        for factor in idx.get("factors", []):
+        for factor in idx.get("factors") or []:
             factor_id = factor["id"]
             factor_name = factor["name"]
             importance = factor.get("relative_importance", "Evaluated")
@@ -847,8 +927,8 @@ class BidProtestAnalyzer:
                 protester_val = format_currency(prot.get("evaluated_price"))
                 awardee_val = format_currency(awd.get("evaluated_price"))
             else:
-                protester_val = prot.get("factor_ratings", {}).get(factor_id, "Evaluated")
-                awardee_val = awd.get("factor_ratings", {}).get(factor_id, "Evaluated")
+                protester_val = (prot.get("factor_ratings") or {}).get(factor_id, "Evaluated")
+                awardee_val = (awd.get("factor_ratings") or {}).get(factor_id, "Evaluated")
             rel_grounds = [g.title for g in self.grounds if g.target_factor == factor_id]
             flaw_desc = "; ".join(rel_grounds) if rel_grounds else "Audited per Section M"
             report_lines.append(f"| **{factor_id}: {factor_name}** | **{importance}** | {protester_val} | {awardee_val} | {flaw_desc} |")
